@@ -21,6 +21,7 @@ type Server struct {
 	authorizedKeys map[string]struct{}
 	usersMu        sync.RWMutex
 	onlineUsers    map[string]*message.User
+	usersByName    map[string]*message.User
 	mu             sync.Mutex
 	listener       net.Listener
 	closed         bool
@@ -32,6 +33,7 @@ func NewServer(address string, signer ssh.Signer, allowlistOnly bool) *Server {
 		allowlistOnly:  allowlistOnly,
 		authorizedKeys: make(map[string]struct{}),
 		onlineUsers:    make(map[string]*message.User),
+		usersByName:    make(map[string]*message.User),
 	}
 	s.hubMan = NewHubManager(s)
 	s.config = &ssh.ServerConfig{
@@ -116,20 +118,32 @@ func (s *Server) ListenAndServe() error {
 func (s *Server) findOnlineUser(username string) *message.User {
 	s.usersMu.RLock()
 	defer s.usersMu.RUnlock()
-	return s.onlineUsers[username]
+	return s.usersByName[username]
 }
 
-func (s *Server) registerOnlineUser(user *message.User) {
+func (s *Server) registerOnlineUser(user *message.User) bool {
 	s.usersMu.Lock()
 	defer s.usersMu.Unlock()
-	s.onlineUsers[user.Username()] = user
+
+	if _, ok := s.onlineUsers[user.Fingerprint()]; ok {
+		return false
+	}
+
+	if _, ok := s.usersByName[user.Username()]; ok {
+		return false
+	}
+
+	s.onlineUsers[user.Fingerprint()] = user
+	s.usersByName[user.Username()] = user
+	return true
 }
 
 func (s *Server) unregisterOnlineUser(user *message.User) {
 	s.usersMu.Lock()
 	defer s.usersMu.Unlock()
-	if s.onlineUsers[user.Username()] == user {
-		delete(s.onlineUsers, user.Username())
+	if s.onlineUsers[user.Fingerprint()] == user {
+		delete(s.onlineUsers, user.Fingerprint())
+		delete(s.usersByName, user.Username())
 	}
 }
 
@@ -187,7 +201,15 @@ func (s *Server) handleConnection(conn net.Conn) {
 		}
 
 		user := message.NewUser(s.hubMan, fp, username, channel)
-		s.registerOnlineUser(user)
+		ok := s.registerOnlineUser(user)
+		if !ok {
+			fmt.Println("User register request failed: already connected")
+			rejectSession(channel, requests, fmt.Sprintf(
+				"Already connected, %q.\r\nCheck for other terminal open.\r\n",
+				sshConn.User(),
+			))
+			continue
+		}
 		go func() {
 			defer s.unregisterOnlineUser(user)
 			user.HandleSession(requests)
