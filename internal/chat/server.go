@@ -23,6 +23,7 @@ type Server struct {
 	onlineUsers    map[string]*message.User
 	mu             sync.Mutex
 	listener       net.Listener
+	closed         bool
 }
 
 func NewServer(address string, signer ssh.Signer, allowlistOnly bool) *Server {
@@ -66,6 +67,7 @@ func (s *Server) addAuthorizedKey(key string) {
 func (s *Server) Shutdown() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.closed = true
 	listener := s.listener
 
 	if listener == nil {
@@ -81,6 +83,11 @@ func (s *Server) ListenAndServe() error {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = listener.Close()
+		return nil
+	}
 	s.listener = listener
 	s.mu.Unlock()
 
