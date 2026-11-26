@@ -4,8 +4,24 @@ services:
     container_name: nite-chat-local
     ports:
       - "2222:2222"
+    environment:
+      REDIS_ADDR: redis:6379
     volumes:
       - nite-chat-hostkey:/app/.ssh
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
     restart: unless-stopped
 
 volumes:

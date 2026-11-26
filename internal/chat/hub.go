@@ -5,6 +5,8 @@ import (
 	"nite-chat/internal/chat/message"
 	"sync"
 	"sync/atomic"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -35,6 +37,7 @@ type kickRequest struct {
 
 type Hub struct {
 	hubName    string
+	rdb        *redis.Client
 	users      map[*message.User]bool
 	broadcast  chan *message.Message
 	register   chan registerRequest
@@ -52,9 +55,10 @@ type Hub struct {
 	shutdownOnce sync.Once
 }
 
-func NewHub(name string, options message.HubOptions, onEmpty ...func(*Hub)) *Hub {
+func NewHub(name string, options message.HubOptions, rdb *redis.Client, onEmpty ...func(*Hub)) *Hub {
 	hub := &Hub{
 		hubName:    name,
+		rdb:        rdb,
 		users:      make(map[*message.User]bool),
 		broadcast:  make(chan *message.Message),
 		register:   make(chan registerRequest),

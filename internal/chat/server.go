@@ -8,12 +8,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/ssh"
 )
 
 type Server struct {
 	address string
 	config  *ssh.ServerConfig
+	rdb     *redis.Client
 	hubMan  *HubManager
 
 	allowlistOnly  bool
@@ -27,15 +29,16 @@ type Server struct {
 	closed         bool
 }
 
-func NewServer(address string, signer ssh.Signer, allowlistOnly bool) *Server {
+func NewServer(address string, signer ssh.Signer, rdb *redis.Client, allowlistOnly bool) *Server {
 	s := &Server{
 		address:        address,
+		rdb:            rdb,
 		allowlistOnly:  allowlistOnly,
 		authorizedKeys: make(map[string]struct{}),
 		onlineUsers:    make(map[string]*message.User),
 		usersByName:    make(map[string]*message.User),
 	}
-	s.hubMan = NewHubManager(s)
+	s.hubMan = NewHubManager(s, rdb)
 	s.config = &ssh.ServerConfig{
 		MaxAuthTries: 3,
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
