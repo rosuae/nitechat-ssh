@@ -5,19 +5,23 @@ import (
 	"nite-chat/internal/chat/message"
 	"sort"
 	"sync"
+
+	"github.com/redis/go-redis/v9"
 )
 
 type HubManager struct {
 	server *Server
+	rdb    *redis.Client
 	hubs   map[string]*Hub
 	mu     sync.RWMutex
 }
 
 type HubInfo = message.HubInfo
 
-func NewHubManager(server *Server) *HubManager {
+func NewHubManager(server *Server, rdb *redis.Client) *HubManager {
 	return &HubManager{
 		server: server,
+		rdb:    rdb,
 		hubs:   make(map[string]*Hub),
 	}
 }
@@ -36,7 +40,7 @@ func (m *HubManager) GetOrCreate(name string, options message.HubOptions) messag
 	if hub, ok := m.hubs[name]; ok { // re-check if other go routine created the room
 		return hub
 	}
-	h := NewHub(name, options, func(hub *Hub) {
+	h := NewHub(name, options, m.rdb, func(hub *Hub) {
 		m.deleteIfEmpty(name, hub)
 	})
 	m.hubs[name] = h

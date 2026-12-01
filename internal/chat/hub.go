@@ -5,6 +5,8 @@ import (
 	"nite-chat/internal/chat/message"
 	"sync"
 	"sync/atomic"
+
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -12,6 +14,11 @@ const (
 )
 
 type registerRequest struct {
+	user   *message.User
+	result chan<- bool
+}
+
+type unregisterRequest struct {
 	user   *message.User
 	result chan<- bool
 }
@@ -30,12 +37,13 @@ type kickRequest struct {
 
 type Hub struct {
 	hubName    string
+	rdb        *redis.Client
 	users      map[*message.User]bool
 	broadcast  chan *message.Message
 	register   chan registerRequest
 	invite     chan inviteRequest
 	kick       chan kickRequest
-	unregister chan *message.User
+	unregister chan unregisterRequest
 	done       chan struct{}
 	onEmpty    func(*Hub)
 	userCount  atomic.Int64
@@ -47,15 +55,16 @@ type Hub struct {
 	shutdownOnce sync.Once
 }
 
-func NewHub(name string, options message.HubOptions, onEmpty ...func(*Hub)) *Hub {
+func NewHub(name string, options message.HubOptions, rdb *redis.Client, onEmpty ...func(*Hub)) *Hub {
 	hub := &Hub{
 		hubName:    name,
+		rdb:        rdb,
 		users:      make(map[*message.User]bool),
 		broadcast:  make(chan *message.Message),
 		register:   make(chan registerRequest),
 		invite:     make(chan inviteRequest),
 		kick:       make(chan kickRequest),
-		unregister: make(chan *message.User),
+		unregister: make(chan unregisterRequest),
 		done:       make(chan struct{}),
 	}
 	if len(onEmpty) > 0 {
@@ -130,11 +139,14 @@ func (h *Hub) Run() {
 				h.cleanupIfEmpty()
 			}
 			request.result <- accepted
-		case user := <-h.unregister:
-			if _, ok := h.users[user]; ok {
-				delete(h.users, user)
+		case request := <-h.unregister:
+			if _, ok := h.users[request.user]; ok {
+				delete(h.users, request.user)
 				h.userCount.Add(-1)
 				h.cleanupIfEmpty()
+				request.result <- true
+			} else {
+				request.result <- false
 			}
 		case msg := <-h.broadcast:
 			var failed []*message.User
@@ -216,11 +228,22 @@ func (h *Hub) KickUser(owner *message.User, target *message.User) bool {
 }
 
 func (h *Hub) UnregisterUser(user *message.User) {
+	result := make(chan bool, 1)
+
 	select {
-	case h.unregister <- user:
+	case h.unregister <- unregisterRequest{
+		user:   user,
+		result: result,
+	}:
 	case <-h.done:
 		return
 	}
+
+	removed := <-result
+	if !removed {
+		return
+	}
+
 	fmt.Println("Unregister user:", user.Username())
 	h.SendMessage(message.NewSystemMessage(user.Username() + " has left your hub."))
 }

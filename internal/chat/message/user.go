@@ -108,7 +108,7 @@ func (u *User) CloseConn() {
 }
 
 func (u *User) Username() string {
-	return u.username + "@" + u.fingerprint[len(u.fingerprint)-4:]
+	return u.username + "@" + u.fingerprint[len(u.fingerprint)-8:]
 }
 
 func (u *User) inputLoop() {

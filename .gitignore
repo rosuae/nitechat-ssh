@@ -1,3 +1,5 @@
+.env
 .idea/
 .server.*
 cmd/nite-chat/.ssh/*
+.DS_Store
