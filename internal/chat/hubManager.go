@@ -45,6 +45,7 @@ func (m *HubManager) GetOrCreate(name string, options message.HubOptions) messag
 	})
 	m.hubs[name] = h
 	go h.Run()
+	go h.listen()
 	fmt.Printf("Created hub: %s\n", name)
 	return h
 }

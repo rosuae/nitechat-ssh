@@ -1,16 +1,23 @@
 package chat
 
 import (
+	"context"
 	"fmt"
 	"nite-chat/internal/chat/message"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
 const (
 	maxUsers = 21
+
+	publishTimeout   = 2 * time.Second
+	subscribeTimeout = 2 * time.Second
+	subscribeRetry   = time.Second
+	readyTimeout     = 3 * time.Second
 )
 
 type registerRequest struct {
@@ -45,6 +52,9 @@ type Hub struct {
 	kick       chan kickRequest
 	unregister chan unregisterRequest
 	done       chan struct{}
+	ctx        context.Context // used by listen, cancelled in Shutdown
+	cancel     context.CancelFunc
+	ready      chan struct{} // closed once Redis confirms the subscription
 	onEmpty    func(*Hub)
 	userCount  atomic.Int64
 
@@ -56,6 +66,7 @@ type Hub struct {
 }
 
 func NewHub(name string, options message.HubOptions, rdb *redis.Client, onEmpty ...func(*Hub)) *Hub {
+	ctx, cancel := context.WithCancel(context.Background())
 	hub := &Hub{
 		hubName:    name,
 		rdb:        rdb,
@@ -66,6 +77,9 @@ func NewHub(name string, options message.HubOptions, rdb *redis.Client, onEmpty 
 		kick:       make(chan kickRequest),
 		unregister: make(chan unregisterRequest),
 		done:       make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+		ready:      make(chan struct{}),
 	}
 	if len(onEmpty) > 0 {
 		hub.onEmpty = onEmpty[0]
@@ -171,6 +185,7 @@ func (h *Hub) Run() {
 func (h *Hub) Shutdown() {
 	h.shutdownOnce.Do(func() {
 		close(h.done)
+		h.cancel()
 	})
 }
 
@@ -180,7 +195,16 @@ func (h *Hub) cleanupIfEmpty() {
 	}
 }
 
-func (h *Hub) RegisterUser(user *message.User) bool {
+func (h *Hub) RegisterUser(user *message.User) error {
+	select {
+	case <-h.ready:
+	case <-h.done:
+		return message.ErrHubUnavailable
+	case <-time.After(readyTimeout):
+		fmt.Println("Redis subscription not ready for hub:", h.hubName)
+		return message.ErrHubUnavailable
+	}
+
 	result := make(chan bool, 1)
 
 	select {
@@ -189,17 +213,17 @@ func (h *Hub) RegisterUser(user *message.User) bool {
 		result: result,
 	}:
 	case <-h.done:
-		return false
+		return message.ErrHubUnavailable
 	}
 
 	accepted := <-result
 	if !accepted {
-		return false
+		return message.ErrJoinRejected
 	}
 
 	fmt.Println("Register user:", user.Username())
-	h.SendMessage(message.NewSystemMessage(user.Username() + " has joined your hub. Say Hi!"))
-	return true
+	h.announce(user.Username() + " has joined your hub. Say Hi!")
+	return nil
 }
 
 func (h *Hub) InviteUser(inviter *message.User, target *message.User) bool {
@@ -245,13 +269,71 @@ func (h *Hub) UnregisterUser(user *message.User) {
 	}
 
 	fmt.Println("Unregister user:", user.Username())
-	h.SendMessage(message.NewSystemMessage(user.Username() + " has left your hub."))
+	h.announce(user.Username() + " has left your hub.")
 }
 
-func (h *Hub) SendMessage(msg *message.Message) {
-	select {
-	case h.broadcast <- msg:
-	case <-h.done:
+func (h *Hub) announce(body string) {
+	if err := h.SendMessage(message.NewSystemMessage(body)); err != nil {
+		fmt.Println("Failed to announce:", err)
+	}
+}
+
+func (h *Hub) redisChannel() string {
+	return "room:" + h.hubName
+}
+
+func (h *Hub) SendMessage(msg *message.Message) error {
+	data, err := msg.Encode()
+	if err != nil {
+		return fmt.Errorf("encode message: %w", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	defer cancel()
+	if err := h.rdb.Publish(ctx, h.redisChannel(), data).Err(); err != nil {
+		return fmt.Errorf("publish message: %w", err)
+	}
+	return nil
+}
+
+func (h *Hub) listen() {
+	pubsub := h.rdb.Subscribe(h.ctx, h.redisChannel())
+	defer pubsub.Close()
+
+	for {
+		_, err := pubsub.ReceiveTimeout(h.ctx, subscribeTimeout)
+		if err == nil {
+			break
+		}
+		select {
+		case <-h.done:
+			return
+		case <-time.After(subscribeRetry):
+			fmt.Println("Retrying Redis subscription:", err)
+		}
+	}
+	close(h.ready)
+
+	messages := pubsub.Channel()
+	for {
+		select {
+		case <-h.done:
+			return
+		case incoming, ok := <-messages:
+			if !ok {
+				return
+			}
+			msg, err := message.DecodeMessage([]byte(incoming.Payload))
+			if err != nil {
+				fmt.Println("Ignoring invalid message:", err)
+				continue
+			}
+			select {
+			case h.broadcast <- msg:
+			case <-h.done:
+				return
+			}
+		}
 	}
 }
 

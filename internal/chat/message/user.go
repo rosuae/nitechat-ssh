@@ -1,6 +1,7 @@
 package message
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -40,10 +41,15 @@ type HubOptions struct {
 	OwnerFingerprint string
 }
 
+var (
+	ErrJoinRejected   = errors.New("join rejected")
+	ErrHubUnavailable = errors.New("hub unavailable")
+)
+
 type Hub interface {
-	RegisterUser(*User) bool
+	RegisterUser(*User) error
 	UnregisterUser(*User)
-	SendMessage(*Message)
+	SendMessage(*Message) error
 	InviteUser(*User, *User) bool
 	KickUser(*User, *User) bool
 	HubDetails() (string, int)
@@ -147,7 +153,10 @@ func (u *User) inputLoop() {
 			continue
 		}
 		u.tty.EraseEcho(raw)
-		hub.SendMessage(NewMessage(u, line))
+		if err := hub.SendMessage(NewMessage(u, line)); err != nil {
+			fmt.Println("Failed to send message:", err)
+			_ = u.tty.WriteLine("Could not send your message, please try again: " + line)
+		}
 	}
 }
 
@@ -202,9 +211,11 @@ func (u *User) JoinHub(room string, options HubOptions) error {
 	}
 
 	newHub := u.hubMan.GetOrCreate(room, options)
-	if success := newHub.RegisterUser(u); !success {
-		u.tty.WriteLine("Cannot join, hub is full or you're already connected.")
-		return nil
+	if err := newHub.RegisterUser(u); err != nil {
+		if errors.Is(err, ErrHubUnavailable) {
+			return u.tty.WriteLine("Cannot join right now. Please try again in a moment.")
+		}
+		return u.tty.WriteLine("Cannot join: the room is full, private, or you're already connected.")
 	}
 
 	if u.currentHub != nil {
