@@ -39,6 +39,8 @@ func main() {
 	rdb := redis.NewClient(&redis.Options{
 		Addr:     redisAddr,
 		Password: os.Getenv("REDIS_PASSWORD"),
+		// without this, go-redis ignores context deadlines on socket reads and writes
+		ContextTimeoutEnabled: true,
 	})
 	defer rdb.Close()
 

@@ -1,6 +1,7 @@
 package message
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -29,10 +30,11 @@ type User struct {
 }
 
 type HubManager interface {
-	GetOrCreate(string, HubOptions) Hub
-	ListRooms() []HubInfo
-	GetRoomInfo(string) (HubInfo, bool)
-	FindUser(string) *User
+	Create(string, HubOptions) (Hub, error)
+	Open(string) (Hub, error)
+	ListRooms() ([]HubInfo, error)
+	RoomExists(string) (bool, error)
+	FindUser(string) (string, error)
 }
 
 type HubOptions struct {
@@ -40,13 +42,22 @@ type HubOptions struct {
 	OwnerFingerprint string
 }
 
+var (
+	ErrJoinRejected   = errors.New("join rejected")
+	ErrHubUnavailable = errors.New("hub unavailable")
+	ErrRoomExists     = errors.New("room already exists")
+	ErrRoomNotFound   = errors.New("room not found")
+	ErrNotAllowed     = errors.New("not allowed")
+	ErrUserNotFound   = errors.New("user not found")
+)
+
 type Hub interface {
-	RegisterUser(*User) bool
+	RegisterUser(*User) error
 	UnregisterUser(*User)
-	SendMessage(*Message)
-	InviteUser(*User, *User) bool
-	KickUser(*User, *User) bool
-	HubDetails() (string, int)
+	SendMessage(*Message) error
+	InviteUser(inviter *User, targetFingerprint string) error
+	KickUser(owner *User, targetFingerprint string) error
+	Name() string
 }
 
 type HubInfo struct {
@@ -147,7 +158,10 @@ func (u *User) inputLoop() {
 			continue
 		}
 		u.tty.EraseEcho(raw)
-		hub.SendMessage(NewMessage(u, line))
+		if err := hub.SendMessage(NewMessage(u, line)); err != nil {
+			fmt.Println("Failed to send message:", err)
+			_ = u.tty.WriteLine("Could not send your message, please try again: " + line)
+		}
 	}
 }
 
@@ -190,26 +204,33 @@ func (u *User) Close() {
 	})
 }
 
-func (u *User) JoinHub(room string, options HubOptions) error {
+func (u *User) JoinHub(room string, create *HubOptions) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
 	if u.currentHub != nil {
-		oldName, _ := u.currentHub.HubDetails()
-		if oldName == room {
+		if u.currentHub.Name() == room {
 			return nil
 		}
 	}
 
-	newHub := u.hubMan.GetOrCreate(room, options)
-	if success := newHub.RegisterUser(u); !success {
-		u.tty.WriteLine("Cannot join, hub is full or you're already connected.")
-		return nil
+	var newHub Hub
+	var err error
+	if create != nil {
+		newHub, err = u.hubMan.Create(room, *create)
+	} else {
+		newHub, err = u.hubMan.Open(room)
+	}
+	if err == nil {
+		err = newHub.RegisterUser(u)
+	}
+	if err != nil {
+		return u.tty.WriteLine(joinErrorText(err))
 	}
 
 	if u.currentHub != nil {
 		oldHub := u.currentHub
-		oldName, _ := oldHub.HubDetails()
+		oldName := oldHub.Name()
 		oldHub.UnregisterUser(u)
 		if err := u.tty.WriteLine("Disconnecting from " + oldName + "..."); err != nil {
 			return err
@@ -221,6 +242,19 @@ func (u *User) JoinHub(room string, options HubOptions) error {
 		return err
 	}
 	return nil
+}
+
+func joinErrorText(err error) string {
+	switch {
+	case errors.Is(err, ErrRoomExists):
+		return "Someone else just created that room. Use /join again to enter it."
+	case errors.Is(err, ErrRoomNotFound):
+		return "That room no longer exists. Use /join again to create it."
+	case errors.Is(err, ErrJoinRejected):
+		return "Cannot join: the room is full, private, or you're already connected."
+	default:
+		return "Cannot join right now. Please try again in a moment."
+	}
 }
 
 func (u *User) LeaveHub() {
@@ -238,7 +272,7 @@ func (u *User) leaveHub(notify bool) {
 		return
 	}
 
-	oldName, _ := u.currentHub.HubDetails()
+	oldName := u.currentHub.Name()
 	u.currentHub.UnregisterUser(u)
 	u.currentHub = nil
 	if notify {

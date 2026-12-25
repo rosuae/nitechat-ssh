@@ -1,16 +1,21 @@
 package chat
 
 import (
+	"context"
 	"fmt"
 	"nite-chat/internal/chat/message"
 	"sync"
-	"sync/atomic"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
 const (
 	maxUsers = 21
+
+	subscribeTimeout = 2 * time.Second
+	subscribeRetry   = time.Second
+	readyTimeout     = 3 * time.Second
 )
 
 type registerRequest struct {
@@ -23,58 +28,46 @@ type unregisterRequest struct {
 	result chan<- bool
 }
 
-type inviteRequest struct {
-	inviter *message.User
-	target  *message.User
-	result  chan<- bool
-}
-
-type kickRequest struct {
-	owner  *message.User
-	target *message.User
-	result chan<- bool
-}
-
 type Hub struct {
 	hubName    string
+	info       roomInfo
 	rdb        *redis.Client
+	store      *roomStore
 	users      map[*message.User]bool
 	broadcast  chan *message.Message
 	register   chan registerRequest
-	invite     chan inviteRequest
-	kick       chan kickRequest
 	unregister chan unregisterRequest
+	checkEmpty chan chan<- struct{} // run closes the received channel when done
+	list       chan chan<- []string // run sends the fingerprints of the hub's users
 	done       chan struct{}
+	ctx        context.Context // used by listen, cancelled in Shutdown
+	cancel     context.CancelFunc
+	ready      chan struct{} // closed once Redis confirms the subscription
 	onEmpty    func(*Hub)
-	userCount  atomic.Int64
-
-	isPrivate        bool
-	allowedUsers     map[string]struct{}
-	ownerFingerprint string
 
 	shutdownOnce sync.Once
 }
 
-func NewHub(name string, options message.HubOptions, rdb *redis.Client, onEmpty ...func(*Hub)) *Hub {
+func NewHub(name string, info roomInfo, rdb *redis.Client, onEmpty ...func(*Hub)) *Hub {
+	ctx, cancel := context.WithCancel(context.Background())
 	hub := &Hub{
 		hubName:    name,
+		info:       info,
 		rdb:        rdb,
+		store:      &roomStore{rdb: rdb},
 		users:      make(map[*message.User]bool),
 		broadcast:  make(chan *message.Message),
 		register:   make(chan registerRequest),
-		invite:     make(chan inviteRequest),
-		kick:       make(chan kickRequest),
 		unregister: make(chan unregisterRequest),
+		checkEmpty: make(chan chan<- struct{}),
+		list:       make(chan chan<- []string),
 		done:       make(chan struct{}),
+		ctx:        ctx,
+		cancel:     cancel,
+		ready:      make(chan struct{}),
 	}
 	if len(onEmpty) > 0 {
 		hub.onEmpty = onEmpty[0]
-	}
-	if options.Private {
-		hub.isPrivate = true
-		hub.allowedUsers = make(map[string]struct{})
-		hub.ownerFingerprint = options.OwnerFingerprint
-		hub.allowedUsers[options.OwnerFingerprint] = struct{}{}
 	}
 	return hub
 }
@@ -84,6 +77,21 @@ func (h *Hub) Run() {
 		select {
 		case <-h.done:
 			return
+		default:
+		}
+
+		select {
+		case <-h.done:
+			return
+		case checked := <-h.checkEmpty:
+			h.cleanupIfEmpty()
+			close(checked)
+		case reply := <-h.list:
+			var fingerprints []string
+			for user := range h.users {
+				fingerprints = append(fingerprints, user.Fingerprint())
+			}
+			reply <- fingerprints
 		case request := <-h.register:
 			alreadyConnected := false
 			for existingUser := range h.users {
@@ -93,76 +101,24 @@ func (h *Hub) Run() {
 				}
 			}
 
-			allowed := !h.isPrivate
-			if h.isPrivate {
-				_, allowed = h.allowedUsers[request.user.Fingerprint()]
-			}
-			if !alreadyConnected && allowed && len(h.users) < maxUsers {
+			if !alreadyConnected {
 				h.users[request.user] = true
-				h.userCount.Add(1)
-				request.result <- true
-			} else {
-				request.result <- false
 			}
-		case request := <-h.invite:
-			accepted := h.isPrivate &&
-				request.inviter.Fingerprint() == h.ownerFingerprint &&
-				h.users[request.inviter] &&
-				request.target.Fingerprint() != h.ownerFingerprint &&
-				len(h.allowedUsers) < maxUsers
-			if accepted {
-				accepted = request.target.Send(message.NewSystemMessage(
-					request.inviter.Username() + " invited you to join " + h.hubName + ".",
-				))
-				if accepted {
-					h.allowedUsers[request.target.Fingerprint()] = struct{}{}
-				}
-			}
-			request.result <- accepted
-		case request := <-h.kick:
-			accepted := h.isPrivate &&
-				request.owner.Fingerprint() == h.ownerFingerprint &&
-				h.users[request.owner] &&
-				h.users[request.target]
-
-			if accepted {
-				delete(h.users, request.target)
-				delete(h.allowedUsers, request.target.Fingerprint())
-				h.userCount.Add(-1)
-
-				kickMessage := message.NewSystemMessage(request.target.Username() + " was kicked from the hub.")
-				for user := range h.users {
-					user.Send(kickMessage)
-				}
-
-				request.target.CloseConn()
-				h.cleanupIfEmpty()
-			}
-			request.result <- accepted
+			request.result <- !alreadyConnected
 		case request := <-h.unregister:
 			if _, ok := h.users[request.user]; ok {
 				delete(h.users, request.user)
-				h.userCount.Add(-1)
 				h.cleanupIfEmpty()
 				request.result <- true
 			} else {
 				request.result <- false
 			}
 		case msg := <-h.broadcast:
-			var failed []*message.User
 			for user := range h.users {
 				if !user.Send(msg) {
 					fmt.Println("Failed to write to user:", user.Username())
-					failed = append(failed, user)
+					user.CloseConn() // ends the session, which unregisters the user
 				}
-			}
-			for _, user := range failed {
-				delete(h.users, user)
-				h.userCount.Add(-1)
-				user.CloseConn()
-			}
-			if len(failed) > 0 {
-				h.cleanupIfEmpty()
 			}
 		}
 	}
@@ -171,6 +127,7 @@ func (h *Hub) Run() {
 func (h *Hub) Shutdown() {
 	h.shutdownOnce.Do(func() {
 		close(h.done)
+		h.cancel()
 	})
 }
 
@@ -180,7 +137,49 @@ func (h *Hub) cleanupIfEmpty() {
 	}
 }
 
-func (h *Hub) RegisterUser(user *message.User) bool {
+func (h *Hub) RegisterUser(user *message.User) error {
+	if err := h.tryRegister(user); err != nil {
+		checked := make(chan struct{})
+		select {
+		case h.checkEmpty <- checked:
+			<-checked
+		case <-h.done:
+		}
+		return err
+	}
+
+	fmt.Println("Register user:", user.Username())
+	h.keepAlive()
+	h.announce(user.Username() + " has joined your hub. Say Hi!")
+	return nil
+}
+
+func (h *Hub) tryRegister(user *message.User) error {
+	if allowed, err := h.mayJoin(user); err != nil {
+		fmt.Println("Failed to check room access:", err)
+		return message.ErrHubUnavailable
+	} else if !allowed {
+		return message.ErrJoinRejected
+	}
+
+	select {
+	case <-h.ready:
+	case <-h.done:
+		return message.ErrHubUnavailable
+	case <-time.After(readyTimeout):
+		fmt.Println("Redis subscription not ready for hub:", h.hubName)
+		return message.ErrHubUnavailable
+	}
+
+	ctx, cancel := redisContext()
+	defer cancel()
+	if entered, err := h.store.enterRoom(ctx, h.info.ID, user.Fingerprint()); err != nil {
+		fmt.Println("Failed to enter room:", err)
+		return message.ErrHubUnavailable
+	} else if !entered {
+		return message.ErrJoinRejected
+	}
+
 	result := make(chan bool, 1)
 
 	select {
@@ -189,45 +188,161 @@ func (h *Hub) RegisterUser(user *message.User) bool {
 		result: result,
 	}:
 	case <-h.done:
-		return false
+		h.leaveRoom(user)
+		return message.ErrHubUnavailable
 	}
 
 	accepted := <-result
 	if !accepted {
-		return false
+		h.leaveRoom(user)
+		return message.ErrJoinRejected
 	}
-
-	fmt.Println("Register user:", user.Username())
-	h.SendMessage(message.NewSystemMessage(user.Username() + " has joined your hub. Say Hi!"))
-	return true
+	return nil
 }
 
-func (h *Hub) InviteUser(inviter *message.User, target *message.User) bool {
-	result := make(chan bool, 1)
-	select {
-	case h.invite <- inviteRequest{inviter: inviter, target: target, result: result}:
-		return <-result
-	case <-h.done:
-		return false
+func (h *Hub) leaveRoom(user *message.User) {
+	ctx, cancel := redisContext()
+	defer cancel()
+	if err := h.store.leaveRoom(ctx, h.info.ID, user.Fingerprint()); err != nil {
+		fmt.Println("Failed to leave room:", err)
 	}
 }
 
-func (h *Hub) KickUser(owner *message.User, target *message.User) bool {
-	result := make(chan bool, 1)
+// mayJoin checks the invite list in Redis, so the answer is the same on every server.
+func (h *Hub) mayJoin(user *message.User) (bool, error) {
+	if !h.info.Private || user.Fingerprint() == h.info.Owner {
+		return true, nil
+	}
+	ctx, cancel := redisContext()
+	defer cancel()
+	return h.store.isInvited(ctx, h.info.ID, user.Fingerprint())
+}
 
-	select {
-	case h.kick <- kickRequest{
-		owner:  owner,
-		target: target,
-		result: result,
-	}:
-		return <-result
-	case <-h.done:
-		return false
+func (h *Hub) isOwner(user *message.User) bool {
+	return h.info.Private && user.Fingerprint() == h.info.Owner
+}
+
+func (h *Hub) InviteUser(inviter *message.User, targetFingerprint string) error {
+	if !h.isOwner(inviter) {
+		return message.ErrNotAllowed
+	}
+
+	ctx, cancel := redisContext()
+	defer cancel()
+	count, err := h.store.invitedCount(ctx, h.info.ID)
+	if err != nil {
+		fmt.Println("Failed to count invites:", err)
+		return message.ErrHubUnavailable
+	}
+	if count+1 >= maxUsers {
+		return message.ErrNotAllowed
+	}
+
+	if err := h.store.invite(ctx, h.info.ID, targetFingerprint); err != nil {
+		fmt.Println("Failed to save invite:", err)
+		return message.ErrHubUnavailable
+	}
+	if err := h.store.publishUserEvent(ctx, userEvent{
+		Type: eventInvite,
+		To:   targetFingerprint,
+		Body: inviter.Username() + " invited you to join " + h.hubName + ".",
+	}); err != nil {
+		fmt.Println("Failed to send invite:", err)
+		return message.ErrHubUnavailable
+	}
+	return nil
+}
+
+// KickUser revokes the invite first, so the target can't rejoin after being removed.
+func (h *Hub) KickUser(owner *message.User, targetFingerprint string) error {
+	if !h.isOwner(owner) {
+		return message.ErrNotAllowed
+	}
+
+	ctx, cancel := redisContext()
+	defer cancel()
+	inRoom, err := h.store.isInRoom(ctx, h.info.ID, targetFingerprint)
+	if err != nil {
+		fmt.Println("Failed to check room members:", err)
+		return message.ErrHubUnavailable
+	}
+	if !inRoom {
+		return message.ErrNotAllowed
+	}
+	if err := h.store.uninvite(ctx, h.info.ID, targetFingerprint); err != nil {
+		fmt.Println("Failed to revoke invite:", err)
+		return message.ErrHubUnavailable
+	}
+	if err := h.store.publishUserEvent(ctx, userEvent{
+		Type:   eventKick,
+		To:     targetFingerprint,
+		RoomID: h.info.ID,
+	}); err != nil {
+		fmt.Println("Failed to send kick:", err)
+		return message.ErrHubUnavailable
+	}
+	return nil
+}
+
+// removeKicked runs on the server where the kicked user is connected.
+func (h *Hub) removeKicked(user *message.User) {
+	if h.remove(user) {
+		h.announce(user.Username() + " was kicked from the hub.")
+		user.CloseConn()
+	}
+}
+
+// heartbeat keeps the room and its members in Redis for as long as someone is in the hub.
+func (h *Hub) heartbeat() {
+	ticker := time.NewTicker(roomRefreshPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.done:
+			return
+		case <-ticker.C:
+			reply := make(chan []string, 1)
+			select {
+			case h.list <- reply:
+			case <-h.done:
+				return
+			}
+			if fingerprints := <-reply; len(fingerprints) > 0 {
+				h.keepAlive()
+				h.renewMembers(fingerprints)
+			}
+		}
+	}
+}
+
+func (h *Hub) renewMembers(fingerprints []string) {
+	ctx, cancel := redisContext()
+	defer cancel()
+	for _, fingerprint := range fingerprints {
+		if _, err := h.store.enterRoom(ctx, h.info.ID, fingerprint); err != nil {
+			fmt.Println("Failed to renew room members:", err)
+			return
+		}
+	}
+}
+
+func (h *Hub) keepAlive() {
+	ctx, cancel := redisContext()
+	defer cancel()
+	if err := h.store.keepAlive(ctx, h.hubName, h.info); err != nil {
+		fmt.Printf("Failed to keep room %s alive: %v\n", h.hubName, err)
 	}
 }
 
 func (h *Hub) UnregisterUser(user *message.User) {
+	if h.remove(user) {
+		fmt.Println("Unregister user:", user.Username())
+		h.announce(user.Username() + " has left your hub.")
+	}
+}
+
+// remove takes the user out of the hub. It returns false if they were not in it.
+func (h *Hub) remove(user *message.User) bool {
 	result := make(chan bool, 1)
 
 	select {
@@ -236,22 +351,78 @@ func (h *Hub) UnregisterUser(user *message.User) {
 		result: result,
 	}:
 	case <-h.done:
-		return
+		return false
 	}
 
-	removed := <-result
-	if !removed {
-		return
+	if !<-result {
+		return false
 	}
-
-	fmt.Println("Unregister user:", user.Username())
-	h.SendMessage(message.NewSystemMessage(user.Username() + " has left your hub."))
+	h.leaveRoom(user)
+	return true
 }
 
-func (h *Hub) SendMessage(msg *message.Message) {
-	select {
-	case h.broadcast <- msg:
-	case <-h.done:
+func (h *Hub) announce(body string) {
+	if err := h.SendMessage(message.NewSystemMessage(body)); err != nil {
+		fmt.Println("Failed to announce:", err)
+	}
+}
+
+func (h *Hub) redisChannel() string {
+	return "room:" + h.info.ID
+}
+
+func (h *Hub) SendMessage(msg *message.Message) error {
+	data, err := msg.Encode()
+	if err != nil {
+		return fmt.Errorf("encode message: %w", err)
+	}
+
+	ctx, cancel := redisContext()
+	defer cancel()
+	if err := h.rdb.Publish(ctx, h.redisChannel(), data).Err(); err != nil {
+		return fmt.Errorf("publish message: %w", err)
+	}
+	return nil
+}
+
+func (h *Hub) listen() {
+	pubsub := h.rdb.Subscribe(h.ctx, h.redisChannel())
+	defer pubsub.Close()
+
+	for {
+		_, err := pubsub.ReceiveTimeout(h.ctx, subscribeTimeout)
+		if err == nil {
+			break
+		}
+		select {
+		case <-h.done:
+			return
+		case <-time.After(subscribeRetry):
+			fmt.Println("Retrying Redis subscription:", err)
+		}
+	}
+	close(h.ready)
+
+	messages := pubsub.Channel()
+	for {
+		select {
+		case <-h.done:
+			return
+		case incoming, ok := <-messages:
+			if !ok {
+				return
+			}
+			msg, err := message.DecodeMessage([]byte(incoming.Payload))
+			if err != nil {
+				fmt.Println("Ignoring invalid message:", err)
+				continue
+			}
+			select {
+			case h.broadcast <- msg:
+			case <-h.done:
+				return
+			}
+		}
 	}
 }
 
@@ -261,6 +432,6 @@ func (h *Hub) SendMessage(msg *message.Message) {
 // 	}
 // }
 
-func (h *Hub) HubDetails() (string, int) {
-	return h.hubName, int(h.userCount.Load())
+func (h *Hub) Name() string {
+	return h.hubName
 }
