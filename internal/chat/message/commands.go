@@ -48,6 +48,19 @@ func (u *User) handleCommand(line string) bool {
 	return false
 }
 
+func (u *User) findTarget(username string) (string, bool) {
+	target, err := u.hubMan.FindUser(username)
+	if errors.Is(err, ErrUserNotFound) {
+		_ = u.tty.WriteLine("User not found: " + username)
+		return "", false
+	}
+	if err != nil {
+		_ = u.tty.WriteLine("Cannot look up users right now. Please try again in a moment.")
+		return "", false
+	}
+	return target, true
+}
+
 func (u *User) invite(username string) {
 	hub := u.currentHubSafe()
 	if hub == nil {
@@ -55,12 +68,11 @@ func (u *User) invite(username string) {
 		return
 	}
 
-	target := u.hubMan.FindUser(username)
-	if target == nil {
-		_ = u.tty.WriteLine("User not found: " + username)
+	target, ok := u.findTarget(username)
+	if !ok {
 		return
 	}
-	if target == u {
+	if target == u.fingerprint {
 		_ = u.tty.WriteLine("You cannot invite yourself.")
 		return
 	}
@@ -71,7 +83,7 @@ func (u *User) invite(username string) {
 		_ = u.tty.WriteLine("Cannot invite right now. Please try again in a moment.")
 		return
 	}
-	_ = u.tty.WriteLine("Invited " + target.Username() + ".")
+	_ = u.tty.WriteLine("Invited " + username + ".")
 }
 
 func (u *User) kick(username string) {
@@ -81,13 +93,12 @@ func (u *User) kick(username string) {
 		return
 	}
 
-	target := u.hubMan.FindUser(username)
-	if target == nil {
-		_ = u.tty.WriteLine("User not found: " + username)
+	target, ok := u.findTarget(username)
+	if !ok {
 		return
 	}
 
-	if target == u {
+	if target == u.fingerprint {
 		_ = u.tty.WriteLine("You cannot kick yourself.")
 		return
 	}
@@ -98,15 +109,12 @@ func (u *User) kick(username string) {
 			"Kick failed. Only the private room owner can kick users in the current room.",
 		)
 		return
-	case errors.Is(err, ErrInviteNotRevoked):
-		_ = u.tty.WriteLine("Kicked " + target.Username() + ", but their invite could not be removed. Kick them again if they return.")
-		return
 	case err != nil:
 		_ = u.tty.WriteLine("Cannot kick right now. Please try again in a moment.")
 		return
 	}
 
-	_ = u.tty.WriteLine("Kicked " + target.Username() + ".")
+	_ = u.tty.WriteLine("Kicked " + username + ".")
 }
 
 func (u *User) handleJoin(rawName string) error {
@@ -182,7 +190,7 @@ func (u *User) listHubs() {
 	var sb strings.Builder
 	sb.WriteString("Active rooms:\r\n")
 	for _, r := range rooms {
-		fmt.Fprintf(&sb, "  %s (%d users on this server)\r\n", r.Name, r.Count)
+		fmt.Fprintf(&sb, "  %s (%d users)\r\n", r.Name, r.Count)
 	}
 	_ = u.tty.WriteLine(sb.String())
 }

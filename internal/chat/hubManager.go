@@ -2,30 +2,29 @@ package chat
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"nite-chat/internal/chat/message"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/redis/go-redis/v9"
 )
 
 type HubManager struct {
-	server *Server
-	rdb    *redis.Client
-	store  *roomStore
-	hubs   map[string]*Hub
-	mu     sync.RWMutex
+	rdb   *redis.Client
+	store *roomStore
+	hubs  map[string]*Hub
+	mu    sync.RWMutex
 }
 
 type HubInfo = message.HubInfo
 
-func NewHubManager(server *Server, rdb *redis.Client) *HubManager {
+func NewHubManager(rdb *redis.Client) *HubManager {
 	return &HubManager{
-		server: server,
-		rdb:    rdb,
-		store:  &roomStore{rdb: rdb},
-		hubs:   make(map[string]*Hub),
+		rdb:   rdb,
+		store: &roomStore{rdb: rdb},
+		hubs:  make(map[string]*Hub),
 	}
 }
 
@@ -90,7 +89,7 @@ func (m *HubManager) openHub(name string, info roomInfo) *Hub {
 	return h
 }
 
-// ListRooms returns the rooms of all servers. Count only covers users on this one.
+// ListRooms returns the rooms and user counts of all servers.
 func (m *HubManager) ListRooms() ([]HubInfo, error) {
 	ctx, cancel := redisContext()
 	defer cancel()
@@ -100,23 +99,24 @@ func (m *HubManager) ListRooms() ([]HubInfo, error) {
 		return nil, message.ErrHubUnavailable
 	}
 
-	counts := make(map[string]int, len(names))
-	for _, name := range names {
-		counts[name] = 0
-	}
-	m.mu.RLock()
-	for name, hub := range m.hubs {
-		_, counts[name] = hub.HubDetails()
-	}
-	m.mu.RUnlock()
-
-	hubs := make([]HubInfo, 0, len(counts))
-	for name, count := range counts {
+	slices.Sort(names)
+	var hubs []HubInfo
+	for _, name := range slices.Compact(names) {
+		info, found, err := m.store.get(ctx, name)
+		if err != nil {
+			fmt.Println("Failed to list rooms:", err)
+			return nil, message.ErrHubUnavailable
+		}
+		if !found { // expired since names was read
+			continue
+		}
+		count, err := m.store.countRoom(ctx, info.ID)
+		if err != nil {
+			fmt.Println("Failed to count room users:", err)
+			return nil, message.ErrHubUnavailable
+		}
 		hubs = append(hubs, HubInfo{Name: name, Count: count})
 	}
-	sort.Slice(hubs, func(i, j int) bool {
-		return hubs[i].Name < hubs[j].Name
-	})
 	return hubs, nil
 }
 
@@ -140,8 +140,30 @@ func (m *HubManager) Find(name string) *Hub {
 	return m.hubs[name]
 }
 
-func (m *HubManager) FindUser(username string) *message.User {
-	return m.server.findOnlineUser(username)
+func (m *HubManager) findByID(roomID string) *Hub {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, hub := range m.hubs {
+		if hub.info.ID == roomID {
+			return hub
+		}
+	}
+	return nil
+}
+
+// FindUser returns the fingerprint of a user connected to any server.
+func (m *HubManager) FindUser(username string) (string, error) {
+	ctx, cancel := redisContext()
+	defer cancel()
+	fingerprint, err := m.store.findUser(ctx, username)
+	if errors.Is(err, redis.Nil) {
+		return "", message.ErrUserNotFound
+	}
+	if err != nil {
+		fmt.Println("Failed to find user:", err)
+		return "", message.ErrHubUnavailable
+	}
+	return fingerprint, nil
 }
 
 // delete (to do: handle users still in a room)

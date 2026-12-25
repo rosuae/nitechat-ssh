@@ -16,9 +16,10 @@ const (
 
 	roomTTL           = 30 * time.Second
 	roomRefreshPeriod = 10 * time.Second
-	inviteTTL = 24 * time.Hour
+	inviteTTL         = 24 * time.Hour
 
-	roomInfoPrefix = "room-info:"
+	roomInfoPrefix    = "room-info:"
+	userEventsChannel = "user-events"
 )
 
 var errRoomReplaced = errors.New("another room took this name")
@@ -28,6 +29,47 @@ type roomInfo struct {
 	Private bool   `json:"private"`
 	Owner   string `json:"owner"`
 }
+
+const (
+	eventInvite = "invite"
+	eventKick   = "kick"
+)
+
+type userEvent struct {
+	Type   string `json:"type"`
+	To     string `json:"to"` // fingerprint
+	RoomID string `json:"room_id,omitempty"`
+	Body   string `json:"body,omitempty"`
+}
+
+var (
+	// saves the login, or renews it if this session already holds it
+	holdUserScript = redis.NewScript(`
+local session = redis.call('GET', KEYS[1])
+if session and session ~= ARGV[1] then return 0 end
+local owner = redis.call('GET', KEYS[2])
+if owner and owner ~= ARGV[2] then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+redis.call('SET', KEYS[2], ARGV[2], 'EX', ARGV[3])
+return 1`)
+
+	// deletes the login only if this session still holds it
+	releaseUserScript = redis.NewScript(`
+if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+return redis.call('DEL', KEYS[1], KEYS[2])`)
+
+	// adds or renews a room member, unless the room is full; the score is the expiry time
+	enterRoomScript = redis.NewScript(`
+local now = tonumber(redis.call('TIME')[1])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+if not redis.call('ZSCORE', KEYS[1], ARGV[1]) and redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+redis.call('ZADD', KEYS[1], now + ARGV[3], ARGV[1])
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 1`)
+
+	countRoomScript = redis.NewScript(`
+return redis.call('ZCOUNT', KEYS[1], '(' .. redis.call('TIME')[1], '+inf')`)
+)
 
 type roomStore struct {
 	rdb *redis.Client
@@ -39,6 +81,18 @@ func redisContext() (context.Context, context.CancelFunc) {
 
 func roomInfoKey(name string) string {
 	return roomInfoPrefix + name
+}
+
+func onlineKeys(fingerprint, username string) []string {
+	return []string{"online:" + fingerprint, onlineNameKey(username)}
+}
+
+func onlineNameKey(username string) string {
+	return "online-name:" + username
+}
+
+func roomUsersKey(roomID string) string {
+	return "room-users:" + roomID
 }
 
 func invitedKey(roomID string) string {
@@ -116,4 +170,48 @@ func (s *roomStore) isInvited(ctx context.Context, roomID, fingerprint string) (
 
 func (s *roomStore) invitedCount(ctx context.Context, roomID string) (int64, error) {
 	return s.rdb.SCard(ctx, invitedKey(roomID)).Result()
+}
+
+// holdUser returns false if the key is already logged in with another session.
+func (s *roomStore) holdUser(ctx context.Context, fingerprint, username, sessionID string) (bool, error) {
+	return holdUserScript.Run(ctx, s.rdb, onlineKeys(fingerprint, username),
+		sessionID, fingerprint, int(roomTTL.Seconds())).Bool()
+}
+
+func (s *roomStore) releaseUser(ctx context.Context, fingerprint, username, sessionID string) error {
+	return releaseUserScript.Run(ctx, s.rdb, onlineKeys(fingerprint, username), sessionID).Err()
+}
+
+func (s *roomStore) findUser(ctx context.Context, username string) (string, error) {
+	return s.rdb.Get(ctx, onlineNameKey(username)).Result()
+}
+
+// enterRoom adds the user, or renews them if already inside. It returns false if the room is full.
+func (s *roomStore) enterRoom(ctx context.Context, roomID, fingerprint string) (bool, error) {
+	return enterRoomScript.Run(ctx, s.rdb, []string{roomUsersKey(roomID)},
+		fingerprint, maxUsers, int(roomTTL.Seconds())).Bool()
+}
+
+func (s *roomStore) leaveRoom(ctx context.Context, roomID, fingerprint string) error {
+	return s.rdb.ZRem(ctx, roomUsersKey(roomID), fingerprint).Err()
+}
+
+func (s *roomStore) isInRoom(ctx context.Context, roomID, fingerprint string) (bool, error) {
+	err := s.rdb.ZScore(ctx, roomUsersKey(roomID), fingerprint).Err()
+	if errors.Is(err, redis.Nil) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (s *roomStore) countRoom(ctx context.Context, roomID string) (int, error) {
+	return countRoomScript.Run(ctx, s.rdb, []string{roomUsersKey(roomID)}).Int()
+}
+
+func (s *roomStore) publishUserEvent(ctx context.Context, event userEvent) error {
+	data, err := json.Marshal(event)
+	if err != nil {
+		return err
+	}
+	return s.rdb.Publish(ctx, userEventsChannel, data).Err()
 }

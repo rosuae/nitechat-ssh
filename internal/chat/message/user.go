@@ -34,7 +34,7 @@ type HubManager interface {
 	Open(string) (Hub, error)
 	ListRooms() ([]HubInfo, error)
 	RoomExists(string) (bool, error)
-	FindUser(string) *User
+	FindUser(string) (string, error)
 }
 
 type HubOptions struct {
@@ -43,21 +43,21 @@ type HubOptions struct {
 }
 
 var (
-	ErrJoinRejected     = errors.New("join rejected")
-	ErrHubUnavailable   = errors.New("hub unavailable")
-	ErrRoomExists       = errors.New("room already exists")
-	ErrRoomNotFound     = errors.New("room not found")
-	ErrNotAllowed       = errors.New("not allowed")
-	ErrInviteNotRevoked = errors.New("user kicked but invite not revoked")
+	ErrJoinRejected   = errors.New("join rejected")
+	ErrHubUnavailable = errors.New("hub unavailable")
+	ErrRoomExists     = errors.New("room already exists")
+	ErrRoomNotFound   = errors.New("room not found")
+	ErrNotAllowed     = errors.New("not allowed")
+	ErrUserNotFound   = errors.New("user not found")
 )
 
 type Hub interface {
 	RegisterUser(*User) error
 	UnregisterUser(*User)
 	SendMessage(*Message) error
-	InviteUser(*User, *User) error
-	KickUser(*User, *User) error
-	HubDetails() (string, int)
+	InviteUser(inviter *User, targetFingerprint string) error
+	KickUser(owner *User, targetFingerprint string) error
+	Name() string
 }
 
 type HubInfo struct {
@@ -209,8 +209,7 @@ func (u *User) JoinHub(room string, create *HubOptions) error {
 	defer u.mu.Unlock()
 
 	if u.currentHub != nil {
-		oldName, _ := u.currentHub.HubDetails()
-		if oldName == room {
+		if u.currentHub.Name() == room {
 			return nil
 		}
 	}
@@ -231,7 +230,7 @@ func (u *User) JoinHub(room string, create *HubOptions) error {
 
 	if u.currentHub != nil {
 		oldHub := u.currentHub
-		oldName, _ := oldHub.HubDetails()
+		oldName := oldHub.Name()
 		oldHub.UnregisterUser(u)
 		if err := u.tty.WriteLine("Disconnecting from " + oldName + "..."); err != nil {
 			return err
@@ -273,7 +272,7 @@ func (u *User) leaveHub(notify bool) {
 		return
 	}
 
-	oldName, _ := u.currentHub.HubDetails()
+	oldName := u.currentHub.Name()
 	u.currentHub.UnregisterUser(u)
 	u.currentHub = nil
 	if notify {

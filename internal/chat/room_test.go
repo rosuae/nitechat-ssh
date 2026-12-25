@@ -33,7 +33,7 @@ func TestCreateRoomHasOneWinner(t *testing.T) {
 	for range 20 {
 		wg.Go(func() {
 			// a manager each, as if every attempt came from another server
-			_, err := NewHubManager(nil, rdb).Create("secret", message.HubOptions{})
+			_, err := NewHubManager(rdb).Create("secret", message.HubOptions{})
 			if err == nil {
 				winners.Add(1)
 			} else if !errors.Is(err, message.ErrRoomExists) {
@@ -97,7 +97,7 @@ func TestKeepAlive(t *testing.T) {
 
 func TestPrivateRoomRulesApplyOnEveryServer(t *testing.T) {
 	_, rdb := newTestRedis(t)
-	serverA, serverB := NewHubManager(nil, rdb), NewHubManager(nil, rdb)
+	serverA, serverB := NewHubManager(rdb), NewHubManager(rdb)
 	alice, bob := newTestUser("alice"), newTestUser("bob")
 
 	hubA, err := serverA.Create("secret", message.HubOptions{Private: true, OwnerFingerprint: alice.Fingerprint()})
@@ -123,11 +123,11 @@ func TestPrivateRoomRulesApplyOnEveryServer(t *testing.T) {
 	if serverB.Find("secret") != nil {
 		t.Error("the rejected join left an empty hub open")
 	}
-	if err := hubA.InviteUser(bob, alice); !errors.Is(err, message.ErrNotAllowed) {
+	if err := hubA.InviteUser(bob, alice.Fingerprint()); !errors.Is(err, message.ErrNotAllowed) {
 		t.Errorf("invite by a non-owner = %v, want ErrNotAllowed", err)
 	}
 
-	if err := hubA.InviteUser(alice, bob); err != nil {
+	if err := hubA.InviteUser(alice, bob.Fingerprint()); err != nil {
 		t.Fatalf("InviteUser: %v", err)
 	}
 	hubB, err := joinB()
