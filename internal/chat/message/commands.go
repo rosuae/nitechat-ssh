@@ -1,6 +1,7 @@
 package message
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -63,8 +64,11 @@ func (u *User) invite(username string) {
 		_ = u.tty.WriteLine("You cannot invite yourself.")
 		return
 	}
-	if !hub.InviteUser(u, target) {
+	if err := hub.InviteUser(u, target); errors.Is(err, ErrNotAllowed) {
 		_ = u.tty.WriteLine("Invite failed. Only the private room owner can invite users, or the room is full.")
+		return
+	} else if err != nil {
+		_ = u.tty.WriteLine("Cannot invite right now. Please try again in a moment.")
 		return
 	}
 	_ = u.tty.WriteLine("Invited " + target.Username() + ".")
@@ -88,10 +92,17 @@ func (u *User) kick(username string) {
 		return
 	}
 
-	if !hub.KickUser(u, target) {
+	switch err := hub.KickUser(u, target); {
+	case errors.Is(err, ErrNotAllowed):
 		_ = u.tty.WriteLine(
 			"Kick failed. Only the private room owner can kick users in the current room.",
 		)
+		return
+	case errors.Is(err, ErrInviteNotRevoked):
+		_ = u.tty.WriteLine("Kicked " + target.Username() + ", but their invite could not be removed. Kick them again if they return.")
+		return
+	case err != nil:
+		_ = u.tty.WriteLine("Cannot kick right now. Please try again in a moment.")
 		return
 	}
 
@@ -108,8 +119,12 @@ func (u *User) handleJoin(rawName string) error {
 		return u.tty.WriteLine(SanitizeBody(err.Error()))
 	}
 
-	if _, ok := u.hubMan.GetRoomInfo(hub); ok {
-		return u.JoinHub(hub, HubOptions{})
+	exists, err := u.hubMan.RoomExists(hub)
+	if err != nil {
+		return u.tty.WriteLine(joinErrorText(err))
+	}
+	if exists {
+		return u.JoinHub(hub, nil)
 	}
 
 	answer, err := u.interogate("That room does not exist. Create it? [y/N]")
@@ -125,12 +140,12 @@ func (u *User) handleJoin(rawName string) error {
 		}
 		switch strings.ToLower(strings.TrimSpace(answer)) {
 		case "y", "yes":
-			return u.JoinHub(hub, HubOptions{
+			return u.JoinHub(hub, &HubOptions{
 				Private:          true,
 				OwnerFingerprint: u.Fingerprint(),
 			})
 		case "", "n", "no":
-			return u.JoinHub(hub, HubOptions{})
+			return u.JoinHub(hub, &HubOptions{})
 		default:
 			return u.tty.WriteLine("Room not created. Please answer yes or no.")
 		}
@@ -155,7 +170,11 @@ func (u *User) interogate(question string) (string, error) {
 }
 
 func (u *User) listHubs() {
-	rooms := u.hubMan.ListRooms()
+	rooms, err := u.hubMan.ListRooms()
+	if err != nil {
+		_ = u.tty.WriteLine("Cannot list rooms right now. Please try again in a moment.")
+		return
+	}
 	if len(rooms) == 0 {
 		_ = u.tty.WriteLine("No active rooms.")
 		return
@@ -163,7 +182,7 @@ func (u *User) listHubs() {
 	var sb strings.Builder
 	sb.WriteString("Active rooms:\r\n")
 	for _, r := range rooms {
-		fmt.Fprintf(&sb, "  %s (%d users)\r\n", r.Name, r.Count)
+		fmt.Fprintf(&sb, "  %s (%d users on this server)\r\n", r.Name, r.Count)
 	}
 	_ = u.tty.WriteLine(sb.String())
 }

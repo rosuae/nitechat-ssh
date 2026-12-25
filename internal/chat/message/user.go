@@ -30,9 +30,10 @@ type User struct {
 }
 
 type HubManager interface {
-	GetOrCreate(string, HubOptions) Hub
-	ListRooms() []HubInfo
-	GetRoomInfo(string) (HubInfo, bool)
+	Create(string, HubOptions) (Hub, error)
+	Open(string) (Hub, error)
+	ListRooms() ([]HubInfo, error)
+	RoomExists(string) (bool, error)
 	FindUser(string) *User
 }
 
@@ -42,16 +43,20 @@ type HubOptions struct {
 }
 
 var (
-	ErrJoinRejected   = errors.New("join rejected")
-	ErrHubUnavailable = errors.New("hub unavailable")
+	ErrJoinRejected     = errors.New("join rejected")
+	ErrHubUnavailable   = errors.New("hub unavailable")
+	ErrRoomExists       = errors.New("room already exists")
+	ErrRoomNotFound     = errors.New("room not found")
+	ErrNotAllowed       = errors.New("not allowed")
+	ErrInviteNotRevoked = errors.New("user kicked but invite not revoked")
 )
 
 type Hub interface {
 	RegisterUser(*User) error
 	UnregisterUser(*User)
 	SendMessage(*Message) error
-	InviteUser(*User, *User) bool
-	KickUser(*User, *User) bool
+	InviteUser(*User, *User) error
+	KickUser(*User, *User) error
 	HubDetails() (string, int)
 }
 
@@ -199,7 +204,7 @@ func (u *User) Close() {
 	})
 }
 
-func (u *User) JoinHub(room string, options HubOptions) error {
+func (u *User) JoinHub(room string, create *HubOptions) error {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 
@@ -210,12 +215,18 @@ func (u *User) JoinHub(room string, options HubOptions) error {
 		}
 	}
 
-	newHub := u.hubMan.GetOrCreate(room, options)
-	if err := newHub.RegisterUser(u); err != nil {
-		if errors.Is(err, ErrHubUnavailable) {
-			return u.tty.WriteLine("Cannot join right now. Please try again in a moment.")
-		}
-		return u.tty.WriteLine("Cannot join: the room is full, private, or you're already connected.")
+	var newHub Hub
+	var err error
+	if create != nil {
+		newHub, err = u.hubMan.Create(room, *create)
+	} else {
+		newHub, err = u.hubMan.Open(room)
+	}
+	if err == nil {
+		err = newHub.RegisterUser(u)
+	}
+	if err != nil {
+		return u.tty.WriteLine(joinErrorText(err))
 	}
 
 	if u.currentHub != nil {
@@ -232,6 +243,19 @@ func (u *User) JoinHub(room string, options HubOptions) error {
 		return err
 	}
 	return nil
+}
+
+func joinErrorText(err error) string {
+	switch {
+	case errors.Is(err, ErrRoomExists):
+		return "Someone else just created that room. Use /join again to enter it."
+	case errors.Is(err, ErrRoomNotFound):
+		return "That room no longer exists. Use /join again to create it."
+	case errors.Is(err, ErrJoinRejected):
+		return "Cannot join: the room is full, private, or you're already connected."
+	default:
+		return "Cannot join right now. Please try again in a moment."
+	}
 }
 
 func (u *User) LeaveHub() {

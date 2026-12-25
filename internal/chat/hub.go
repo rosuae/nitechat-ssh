@@ -14,7 +14,6 @@ import (
 const (
 	maxUsers = 21
 
-	publishTimeout   = 2 * time.Second
 	subscribeTimeout = 2 * time.Second
 	subscribeRetry   = time.Second
 	readyTimeout     = 3 * time.Second
@@ -44,13 +43,16 @@ type kickRequest struct {
 
 type Hub struct {
 	hubName    string
+	info       roomInfo
 	rdb        *redis.Client
+	store      *roomStore
 	users      map[*message.User]bool
 	broadcast  chan *message.Message
 	register   chan registerRequest
 	invite     chan inviteRequest
 	kick       chan kickRequest
 	unregister chan unregisterRequest
+	checkEmpty chan chan<- struct{} // run closes the received channel when done
 	done       chan struct{}
 	ctx        context.Context // used by listen, cancelled in Shutdown
 	cancel     context.CancelFunc
@@ -58,24 +60,23 @@ type Hub struct {
 	onEmpty    func(*Hub)
 	userCount  atomic.Int64
 
-	isPrivate        bool
-	allowedUsers     map[string]struct{}
-	ownerFingerprint string
-
 	shutdownOnce sync.Once
 }
 
-func NewHub(name string, options message.HubOptions, rdb *redis.Client, onEmpty ...func(*Hub)) *Hub {
+func NewHub(name string, info roomInfo, rdb *redis.Client, onEmpty ...func(*Hub)) *Hub {
 	ctx, cancel := context.WithCancel(context.Background())
 	hub := &Hub{
 		hubName:    name,
+		info:       info,
 		rdb:        rdb,
+		store:      &roomStore{rdb: rdb},
 		users:      make(map[*message.User]bool),
 		broadcast:  make(chan *message.Message),
 		register:   make(chan registerRequest),
 		invite:     make(chan inviteRequest),
 		kick:       make(chan kickRequest),
 		unregister: make(chan unregisterRequest),
+		checkEmpty: make(chan chan<- struct{}),
 		done:       make(chan struct{}),
 		ctx:        ctx,
 		cancel:     cancel,
@@ -83,12 +84,6 @@ func NewHub(name string, options message.HubOptions, rdb *redis.Client, onEmpty 
 	}
 	if len(onEmpty) > 0 {
 		hub.onEmpty = onEmpty[0]
-	}
-	if options.Private {
-		hub.isPrivate = true
-		hub.allowedUsers = make(map[string]struct{})
-		hub.ownerFingerprint = options.OwnerFingerprint
-		hub.allowedUsers[options.OwnerFingerprint] = struct{}{}
 	}
 	return hub
 }
@@ -98,6 +93,15 @@ func (h *Hub) Run() {
 		select {
 		case <-h.done:
 			return
+		default:
+		}
+
+		select {
+		case <-h.done:
+			return
+		case checked := <-h.checkEmpty:
+			h.cleanupIfEmpty()
+			close(checked)
 		case request := <-h.register:
 			alreadyConnected := false
 			for existingUser := range h.users {
@@ -107,11 +111,7 @@ func (h *Hub) Run() {
 				}
 			}
 
-			allowed := !h.isPrivate
-			if h.isPrivate {
-				_, allowed = h.allowedUsers[request.user.Fingerprint()]
-			}
-			if !alreadyConnected && allowed && len(h.users) < maxUsers {
+			if !alreadyConnected && len(h.users) < maxUsers {
 				h.users[request.user] = true
 				h.userCount.Add(1)
 				request.result <- true
@@ -119,29 +119,18 @@ func (h *Hub) Run() {
 				request.result <- false
 			}
 		case request := <-h.invite:
-			accepted := h.isPrivate &&
-				request.inviter.Fingerprint() == h.ownerFingerprint &&
+			request.result <- h.info.Private &&
+				request.inviter.Fingerprint() == h.info.Owner &&
 				h.users[request.inviter] &&
-				request.target.Fingerprint() != h.ownerFingerprint &&
-				len(h.allowedUsers) < maxUsers
-			if accepted {
-				accepted = request.target.Send(message.NewSystemMessage(
-					request.inviter.Username() + " invited you to join " + h.hubName + ".",
-				))
-				if accepted {
-					h.allowedUsers[request.target.Fingerprint()] = struct{}{}
-				}
-			}
-			request.result <- accepted
+				request.target.Fingerprint() != h.info.Owner
 		case request := <-h.kick:
-			accepted := h.isPrivate &&
-				request.owner.Fingerprint() == h.ownerFingerprint &&
+			accepted := h.info.Private &&
+				request.owner.Fingerprint() == h.info.Owner &&
 				h.users[request.owner] &&
 				h.users[request.target]
 
 			if accepted {
 				delete(h.users, request.target)
-				delete(h.allowedUsers, request.target.Fingerprint())
 				h.userCount.Add(-1)
 
 				kickMessage := message.NewSystemMessage(request.target.Username() + " was kicked from the hub.")
@@ -196,6 +185,30 @@ func (h *Hub) cleanupIfEmpty() {
 }
 
 func (h *Hub) RegisterUser(user *message.User) error {
+	if err := h.tryRegister(user); err != nil {
+		checked := make(chan struct{})
+		select {
+		case h.checkEmpty <- checked:
+			<-checked
+		case <-h.done:
+		}
+		return err
+	}
+
+	fmt.Println("Register user:", user.Username())
+	h.keepAlive()
+	h.announce(user.Username() + " has joined your hub. Say Hi!")
+	return nil
+}
+
+func (h *Hub) tryRegister(user *message.User) error {
+	if allowed, err := h.mayJoin(user); err != nil {
+		fmt.Println("Failed to check room access:", err)
+		return message.ErrHubUnavailable
+	} else if !allowed {
+		return message.ErrJoinRejected
+	}
+
 	select {
 	case <-h.ready:
 	case <-h.done:
@@ -220,23 +233,57 @@ func (h *Hub) RegisterUser(user *message.User) error {
 	if !accepted {
 		return message.ErrJoinRejected
 	}
-
-	fmt.Println("Register user:", user.Username())
-	h.announce(user.Username() + " has joined your hub. Say Hi!")
 	return nil
 }
 
-func (h *Hub) InviteUser(inviter *message.User, target *message.User) bool {
+// mayJoin checks the invite list in Redis, so the answer is the same on every server.
+func (h *Hub) mayJoin(user *message.User) (bool, error) {
+	if !h.info.Private || user.Fingerprint() == h.info.Owner {
+		return true, nil
+	}
+	ctx, cancel := redisContext()
+	defer cancel()
+	return h.store.isInvited(ctx, h.info.ID, user.Fingerprint())
+}
+
+func (h *Hub) InviteUser(inviter *message.User, target *message.User) error {
 	result := make(chan bool, 1)
 	select {
 	case h.invite <- inviteRequest{inviter: inviter, target: target, result: result}:
-		return <-result
 	case <-h.done:
-		return false
+		return message.ErrHubUnavailable
 	}
+	if !<-result {
+		return message.ErrNotAllowed
+	}
+
+	ctx, cancel := redisContext()
+	defer cancel()
+	count, err := h.store.invitedCount(ctx, h.info.ID)
+	if err != nil {
+		fmt.Println("Failed to count invites:", err)
+		return message.ErrHubUnavailable
+	}
+	if count+1 >= maxUsers {
+		return message.ErrNotAllowed
+	}
+
+	if err := h.store.invite(ctx, h.info.ID, target.Fingerprint()); err != nil {
+		fmt.Println("Failed to save invite:", err)
+		return message.ErrHubUnavailable
+	}
+	if !target.Send(message.NewSystemMessage(
+		inviter.Username() + " invited you to join " + h.hubName + ".",
+	)) {
+		if err := h.store.uninvite(ctx, h.info.ID, target.Fingerprint()); err != nil {
+			fmt.Println("Failed to undo invite:", err)
+		}
+		return message.ErrHubUnavailable
+	}
+	return nil
 }
 
-func (h *Hub) KickUser(owner *message.User, target *message.User) bool {
+func (h *Hub) KickUser(owner *message.User, target *message.User) error {
 	result := make(chan bool, 1)
 
 	select {
@@ -245,9 +292,43 @@ func (h *Hub) KickUser(owner *message.User, target *message.User) bool {
 		target: target,
 		result: result,
 	}:
-		return <-result
 	case <-h.done:
-		return false
+		return message.ErrHubUnavailable
+	}
+	if !<-result {
+		return message.ErrNotAllowed
+	}
+
+	ctx, cancel := redisContext()
+	defer cancel()
+	if err := h.store.uninvite(ctx, h.info.ID, target.Fingerprint()); err != nil {
+		fmt.Println("Failed to revoke invite:", err)
+		return message.ErrInviteNotRevoked
+	}
+	return nil
+}
+
+// heartbeat keeps the room's info in Redis for as long as someone is in the hub.
+func (h *Hub) heartbeat() {
+	ticker := time.NewTicker(roomRefreshPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-h.done:
+			return
+		case <-ticker.C:
+			if h.userCount.Load() > 0 {
+				h.keepAlive()
+			}
+		}
+	}
+}
+
+func (h *Hub) keepAlive() {
+	ctx, cancel := redisContext()
+	defer cancel()
+	if err := h.store.keepAlive(ctx, h.hubName, h.info); err != nil {
+		fmt.Printf("Failed to keep room %s alive: %v\n", h.hubName, err)
 	}
 }
 
@@ -279,7 +360,7 @@ func (h *Hub) announce(body string) {
 }
 
 func (h *Hub) redisChannel() string {
-	return "room:" + h.hubName
+	return "room:" + h.info.ID
 }
 
 func (h *Hub) SendMessage(msg *message.Message) error {
@@ -288,7 +369,7 @@ func (h *Hub) SendMessage(msg *message.Message) error {
 		return fmt.Errorf("encode message: %w", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), publishTimeout)
+	ctx, cancel := redisContext()
 	defer cancel()
 	if err := h.rdb.Publish(ctx, h.redisChannel(), data).Err(); err != nil {
 		return fmt.Errorf("publish message: %w", err)

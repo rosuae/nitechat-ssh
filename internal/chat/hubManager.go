@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"crypto/rand"
 	"fmt"
 	"nite-chat/internal/chat/message"
 	"sort"
@@ -12,6 +13,7 @@ import (
 type HubManager struct {
 	server *Server
 	rdb    *redis.Client
+	store  *roomStore
 	hubs   map[string]*Hub
 	mu     sync.RWMutex
 }
@@ -22,60 +24,114 @@ func NewHubManager(server *Server, rdb *redis.Client) *HubManager {
 	return &HubManager{
 		server: server,
 		rdb:    rdb,
+		store:  &roomStore{rdb: rdb},
 		hubs:   make(map[string]*Hub),
 	}
 }
 
-// create (to do: fix the case where two users want the same room name)
-func (m *HubManager) GetOrCreate(name string, options message.HubOptions) message.Hub {
-	m.mu.RLock()
-	hub, ok := m.hubs[name]
-	m.mu.RUnlock()
-	if ok {
-		return hub
+// Create makes a new room. It returns ErrRoomExists if any server already has one
+// with this name, so the caller's options are never silently ignored.
+func (m *HubManager) Create(name string, options message.HubOptions) (message.Hub, error) {
+	if m.Find(name) != nil {
+		return nil, message.ErrRoomExists
 	}
 
+	info := roomInfo{ID: rand.Text(), Private: options.Private, Owner: options.OwnerFingerprint}
+	ctx, cancel := redisContext()
+	defer cancel()
+	created, err := m.store.create(ctx, name, info)
+	if err != nil {
+		fmt.Println("Failed to create room:", err)
+		return nil, message.ErrHubUnavailable
+	}
+	if !created {
+		return nil, message.ErrRoomExists
+	}
+
+	hub := m.openHub(name, info)
+	if hub.info.ID != info.ID {
+		return nil, message.ErrRoomExists
+	}
+	return hub, nil
+}
+
+func (m *HubManager) Open(name string) (message.Hub, error) {
+	if hub := m.Find(name); hub != nil {
+		return hub, nil
+	}
+
+	ctx, cancel := redisContext()
+	defer cancel()
+	info, found, err := m.store.get(ctx, name)
+	if err != nil {
+		fmt.Println("Failed to open room:", err)
+		return nil, message.ErrHubUnavailable
+	}
+	if !found {
+		return nil, message.ErrRoomNotFound
+	}
+	return m.openHub(name, info), nil
+}
+
+func (m *HubManager) openHub(name string, info roomInfo) *Hub {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if hub, ok := m.hubs[name]; ok { // re-check if other go routine created the room
+	if hub, ok := m.hubs[name]; ok { // another goroutine may have opened it
 		return hub
 	}
-	h := NewHub(name, options, m.rdb, func(hub *Hub) {
+	h := NewHub(name, info, m.rdb, func(hub *Hub) {
 		m.deleteIfEmpty(name, hub)
 	})
 	m.hubs[name] = h
 	go h.Run()
 	go h.listen()
-	fmt.Printf("Created hub: %s\n", name)
+	go h.heartbeat()
+	fmt.Printf("Opened hub: %s\n", name)
 	return h
 }
 
-// list
-func (m *HubManager) ListRooms() []HubInfo {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
+// ListRooms returns the rooms of all servers. Count only covers users on this one.
+func (m *HubManager) ListRooms() ([]HubInfo, error) {
+	ctx, cancel := redisContext()
+	defer cancel()
+	names, err := m.store.names(ctx)
+	if err != nil {
+		fmt.Println("Failed to list rooms:", err)
+		return nil, message.ErrHubUnavailable
+	}
 
-	hubs := make([]HubInfo, 0, len(m.hubs))
-	for _, hub := range m.hubs {
-		name, userCount := hub.HubDetails()
-		hubs = append(hubs, HubInfo{Name: name, Count: userCount})
+	counts := make(map[string]int, len(names))
+	for _, name := range names {
+		counts[name] = 0
+	}
+	m.mu.RLock()
+	for name, hub := range m.hubs {
+		_, counts[name] = hub.HubDetails()
+	}
+	m.mu.RUnlock()
+
+	hubs := make([]HubInfo, 0, len(counts))
+	for name, count := range counts {
+		hubs = append(hubs, HubInfo{Name: name, Count: count})
 	}
 	sort.Slice(hubs, func(i, j int) bool {
 		return hubs[i].Name < hubs[j].Name
 	})
-	return hubs
+	return hubs, nil
 }
 
-func (m *HubManager) GetRoomInfo(name string) (HubInfo, bool) {
-	m.mu.RLock()
-	hub, ok := m.hubs[name]
-	m.mu.RUnlock()
-	if !ok {
-		return message.HubInfo{}, false
+func (m *HubManager) RoomExists(name string) (bool, error) {
+	if m.Find(name) != nil {
+		return true, nil
 	}
-
-	hubName, userCount := hub.HubDetails()
-	return message.HubInfo{Name: hubName, Count: userCount}, true
+	ctx, cancel := redisContext()
+	defer cancel()
+	_, found, err := m.store.get(ctx, name)
+	if err != nil {
+		fmt.Println("Failed to look up room:", err)
+		return false, message.ErrHubUnavailable
+	}
+	return found, nil
 }
 
 func (m *HubManager) Find(name string) *Hub {
