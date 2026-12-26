@@ -29,41 +29,31 @@ type Server struct {
 	store   *roomStore
 	hubMan  *HubManager
 
-	allowlistOnly  bool
-	keysMu         sync.RWMutex
-	authorizedKeys map[string]struct{}
-	connsMu        sync.Mutex
-	conns          int
-	connsByIP      map[string]int
-	usersMu        sync.RWMutex
-	onlineUsers    map[string]*message.User
-	sessions       sync.WaitGroup
-	mu             sync.Mutex
-	listener       net.Listener
-	closed         bool
+	connsMu     sync.Mutex
+	conns       int
+	connsByIP   map[string]int
+	usersMu     sync.RWMutex
+	onlineUsers map[string]*message.User
+	sessions    sync.WaitGroup
+	mu          sync.Mutex
+	listener    net.Listener
+	closed      bool
 }
 
-func NewServer(address string, signer ssh.Signer, rdb *redis.Client, allowlistOnly bool) *Server {
+func NewServer(address string, signer ssh.Signer, rdb *redis.Client) *Server {
 	s := &Server{
-		address:        address,
-		rdb:            rdb,
-		store:          &roomStore{rdb: rdb},
-		allowlistOnly:  allowlistOnly,
-		authorizedKeys: make(map[string]struct{}),
-		connsByIP:      make(map[string]int),
-		onlineUsers:    make(map[string]*message.User),
+		address:     address,
+		rdb:         rdb,
+		store:       &roomStore{rdb: rdb},
+		connsByIP:   make(map[string]int),
+		onlineUsers: make(map[string]*message.User),
 	}
 	s.hubMan = NewHubManager(rdb)
 	s.config = &ssh.ServerConfig{
 		MaxAuthTries: 3,
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			fp := ssh.FingerprintSHA256(key)
-			if s.allowlistOnly && !s.isAuthorizedKey(fp) {
-				return nil, fmt.Errorf("%s is not authorized", fp)
-			}
-			s.addAuthorizedKey(fp)
 			return &ssh.Permissions{
-				Extensions: map[string]string{"fingerprint": fp},
+				Extensions: map[string]string{"fingerprint": ssh.FingerprintSHA256(key)},
 			}, nil
 		},
 	}
@@ -71,17 +61,32 @@ func NewServer(address string, signer ssh.Signer, rdb *redis.Client, allowlistOn
 	return s
 }
 
-func (s *Server) isAuthorizedKey(key string) bool {
-	s.keysMu.RLock()
-	defer s.keysMu.RUnlock()
-	_, ok := s.authorizedKeys[key]
-	return ok
+func (s *Server) Ban(username string) (string, error) {
+	fingerprint, err := s.hubMan.FindUser(username)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := redisContext()
+	defer cancel()
+	if err := s.store.ban(ctx, fingerprint); err != nil {
+		return "", err
+	}
+	if err := s.store.publishUserEvent(ctx, userEvent{Type: eventBan, To: fingerprint}); err != nil {
+		return "", fmt.Errorf("banned %s, but could not disconnect them: %w", fingerprint, err)
+	}
+	return fingerprint, nil
 }
 
-func (s *Server) addAuthorizedKey(key string) {
-	s.keysMu.Lock()
-	defer s.keysMu.Unlock()
-	s.authorizedKeys[key] = struct{}{}
+func (s *Server) Unban(fingerprint string) (bool, error) {
+	ctx, cancel := redisContext()
+	defer cancel()
+	return s.store.unban(ctx, fingerprint)
+}
+
+func (s *Server) isBanned(fingerprint string) (bool, error) {
+	ctx, cancel := redisContext()
+	defer cancel()
+	return s.store.isBanned(ctx, fingerprint)
 }
 
 func (s *Server) acquireConn(ip string) bool {
@@ -211,6 +216,8 @@ func (s *Server) handleUserEvents(events <-chan *redis.Message) {
 			if hub := s.hubMan.findByID(event.RoomID); hub != nil {
 				hub.removeKicked(user)
 			}
+		case eventBan:
+			user.CloseConn()
 		}
 	}
 }
@@ -331,6 +338,16 @@ func (s *Server) handleConnection(conn net.Conn) {
 				"Already connected, %q.\r\nCheck for other terminal open, or try again in 30 seconds.\r\n",
 				sshConn.User(),
 			))
+			continue
+		}
+		if banned, err := s.isBanned(fp); banned || err != nil {
+			s.unregisterOnlineUser(user, sessionID)
+			reason := "You are banned from this server.\r\n"
+			if err != nil {
+				fmt.Println("Failed to check bans:", err)
+				reason = "Cannot log in right now. Please try again in a moment.\r\n"
+			}
+			rejectSession(channel, requests, reason)
 			continue
 		}
 		s.sessions.Go(func() {

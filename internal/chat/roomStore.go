@@ -20,6 +20,7 @@ const (
 
 	roomInfoPrefix    = "room-info:"
 	userEventsChannel = "user-events"
+	bannedKey         = "banned" // never expires
 )
 
 var errRoomReplaced = errors.New("another room took this name")
@@ -33,6 +34,7 @@ type roomInfo struct {
 const (
 	eventInvite = "invite"
 	eventKick   = "kick"
+	eventBan    = "ban"
 )
 
 type userEvent struct {
@@ -214,4 +216,17 @@ func (s *roomStore) publishUserEvent(ctx context.Context, event userEvent) error
 		return err
 	}
 	return s.rdb.Publish(ctx, userEventsChannel, data).Err()
+}
+
+func (s *roomStore) ban(ctx context.Context, fingerprint string) error {
+	return s.rdb.SAdd(ctx, bannedKey, fingerprint).Err()
+}
+
+func (s *roomStore) unban(ctx context.Context, fingerprint string) (bool, error) {
+	removed, err := s.rdb.SRem(ctx, bannedKey, fingerprint).Result()
+	return removed > 0, err
+}
+
+func (s *roomStore) isBanned(ctx context.Context, fingerprint string) (bool, error) {
+	return s.rdb.SIsMember(ctx, bannedKey, fingerprint).Result()
 }

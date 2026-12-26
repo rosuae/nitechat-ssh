@@ -11,10 +11,14 @@ services:
     depends_on:
       redis:
         condition: service_healthy
+    stdin_open: true 
     restart: unless-stopped
 
   redis:
     image: redis:7
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
     ports:
       - "6379:6379"
     healthcheck:
@@ -25,4 +29,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  redis-data:
   nite-chat-hostkey:

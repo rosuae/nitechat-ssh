@@ -131,6 +131,19 @@ In the terminal running the server, enter:
 This shuts down the TCP listener cleanly. `/quit` entered in an SSH session
 only closes that client session.
 
+## Banning users
+
+In the same terminal, for all servers that share the Redis:
+
+```text
+/ban <username>
+/unban <fingerprint>
+```
+
+`/ban` needs the full displayed name of a connected user. It prints the key
+fingerprint to use with `/unban`. A ban covers one SSH key, so it does not stop
+someone from returning with a new key.
+
 ## Architecture
 
 The executable entry point is in `cmd/nite-chat`. The SSH server and chat

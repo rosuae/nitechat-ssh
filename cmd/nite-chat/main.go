@@ -49,7 +49,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	server := chat.NewServer(net.JoinHostPort("", port), signer, rdb, false)
+	server := chat.NewServer(net.JoinHostPort("", port), signer, rdb)
 
 	serverErr := make(chan error, 1)
 	go func() {
@@ -57,9 +57,9 @@ func main() {
 	}()
 
 	quit := make(chan struct{}, 1)
-	go readConsole(quit)
+	go readConsole(server, quit)
 
-	fmt.Println("/quit to stop the server.")
+	fmt.Println("Commands: /ban <username>, /unban <fingerprint>, /quit to stop the server.")
 
 	select {
 	case <-ctx.Done():
@@ -84,15 +84,30 @@ func main() {
 	fmt.Println("server stopped successfully")
 }
 
-func readConsole(quit chan<- struct{}) {
+func readConsole(server *chat.Server, quit chan<- struct{}) {
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
-		command := strings.TrimSpace(scanner.Text())
+		command, arg, _ := strings.Cut(strings.TrimSpace(scanner.Text()), " ")
+		arg = strings.TrimSpace(arg)
 
 		switch command {
 		case "/quit":
 			quit <- struct{}{}
 			return
+		case "/ban":
+			if fingerprint, err := server.Ban(arg); err != nil {
+				fmt.Println("ban failed:", err)
+			} else {
+				fmt.Println("banned", arg+", undo with: /unban", fingerprint)
+			}
+		case "/unban":
+			if unbanned, err := server.Unban(arg); err != nil {
+				fmt.Println("unban failed:", err)
+			} else if !unbanned {
+				fmt.Println("not banned:", arg)
+			} else {
+				fmt.Println("unbanned", arg)
+			}
 		case "":
 			continue
 		default:
