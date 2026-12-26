@@ -15,7 +15,12 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const shutdownTimeout = 5 * time.Second
+const (
+	shutdownTimeout = 5 * time.Second
+
+	maxConnections      = 500
+	maxConnectionsPerIP = 5
+)
 
 type Server struct {
 	address string
@@ -27,6 +32,9 @@ type Server struct {
 	allowlistOnly  bool
 	keysMu         sync.RWMutex
 	authorizedKeys map[string]struct{}
+	connsMu        sync.Mutex
+	conns          int
+	connsByIP      map[string]int
 	usersMu        sync.RWMutex
 	onlineUsers    map[string]*message.User
 	sessions       sync.WaitGroup
@@ -42,6 +50,7 @@ func NewServer(address string, signer ssh.Signer, rdb *redis.Client, allowlistOn
 		store:          &roomStore{rdb: rdb},
 		allowlistOnly:  allowlistOnly,
 		authorizedKeys: make(map[string]struct{}),
+		connsByIP:      make(map[string]int),
 		onlineUsers:    make(map[string]*message.User),
 	}
 	s.hubMan = NewHubManager(rdb)
@@ -73,6 +82,27 @@ func (s *Server) addAuthorizedKey(key string) {
 	s.keysMu.Lock()
 	defer s.keysMu.Unlock()
 	s.authorizedKeys[key] = struct{}{}
+}
+
+func (s *Server) acquireConn(ip string) bool {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	if s.conns >= maxConnections || s.connsByIP[ip] >= maxConnectionsPerIP {
+		return false
+	}
+	s.conns++
+	s.connsByIP[ip]++
+	return true
+}
+
+func (s *Server) releaseConn(ip string) {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	s.conns--
+	s.connsByIP[ip]--
+	if s.connsByIP[ip] == 0 {
+		delete(s.connsByIP, ip)
+	}
 }
 
 func (s *Server) Shutdown() error {
@@ -146,7 +176,17 @@ func (s *Server) ListenAndServe() error {
 			}
 			return fmt.Errorf("accept connection: %w", err)
 		}
-		go s.handleConnection(conn)
+		// shortcut: behind a load balancer all users share its IP, PROXY protocol then
+		ip, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+		if !s.acquireConn(ip) {
+			fmt.Println("Connection limit reached, refused", ip)
+			_ = conn.Close()
+			continue
+		}
+		go func() {
+			defer s.releaseConn(ip)
+			s.handleConnection(conn)
+		}()
 	}
 }
 
