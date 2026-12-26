@@ -58,12 +58,12 @@ func TestRoomLimitIsGlobal(t *testing.T) {
 		}
 	}
 
-	for i := range maxUsers {
+	for i := range MaxUsersPerRoom {
 		enter(fmt.Sprint("user", i), true)
 	}
 	enter("late", false)
 	enter("user0", true) // renewing works in a full room
-	count(maxUsers)
+	count(MaxUsersPerRoom)
 	if err := store.leaveRoom(ctx, "room", "user0"); err != nil {
 		t.Fatal(err)
 	}

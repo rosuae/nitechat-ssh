@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const messageMaxLength = 500
+var MaxLength = 500
 
 type Message struct {
 	sender    string

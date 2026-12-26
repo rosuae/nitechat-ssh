@@ -7,18 +7,23 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"nite-chat/internal/chat"
+	"nite-chat/internal/chat/message"
 	"nite-chat/internal/hostkey"
 
+	"github.com/joho/godotenv"
 	"github.com/redis/go-redis/v9"
 )
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	_ = godotenv.Load() // .env is optional
 
 	hostKeyPath, err := hostkey.DefaultPath()
 	if err != nil {
@@ -31,6 +36,11 @@ func main() {
 		fmt.Println("failed to load host key:", err)
 		os.Exit(1)
 	}
+
+	chat.MaxUsersPerRoom = envInt("MAX_USERS_PER_ROOM", chat.MaxUsersPerRoom)
+	chat.MaxConnections = envInt("MAX_CONNECTIONS", chat.MaxConnections)
+	chat.MaxConnectionsPerIP = envInt("MAX_CONNECTIONS_PER_IP", chat.MaxConnectionsPerIP)
+	message.MaxLength = envInt("MAX_MESSAGE_LENGTH", message.MaxLength)
 
 	port := envOr("PORT", "2222")
 	redisAddr := envOr("REDIS_ADDR", "localhost:6379")
@@ -117,6 +127,19 @@ func readConsole(server *chat.Server, quit chan<- struct{}) {
 	if err := scanner.Err(); err != nil {
 		fmt.Println("failed to read terminal command:", err)
 	}
+}
+
+func envInt(key string, fallback int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 {
+		fmt.Printf("%s must be a positive number, got %q\n", key, v)
+		os.Exit(1)
+	}
+	return n
 }
 
 func envOr(key, fallback string) string {

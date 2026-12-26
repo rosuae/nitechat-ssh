@@ -111,6 +111,11 @@ func (u *User) Send(msg *Message) bool {
 	}
 }
 
+func (u *User) Disconnect(reason string) {
+	_ = u.tty.WriteLine("*** " + reason)
+	u.CloseConn()
+}
+
 func (u *User) CloseConn() {
 	u.connOnce.Do(func() {
 		if err := u.tty.Close(); err != nil {
@@ -142,8 +147,8 @@ func (u *User) inputLoop() {
 			}
 			continue
 		}
-		if len([]rune(line)) > messageMaxLength {
-			_ = u.tty.WriteLine("couldn't send, length limit reached: " + fmt.Sprint(messageMaxLength))
+		if len([]rune(line)) > MaxLength {
+			_ = u.tty.WriteLine("couldn't send, length limit reached: " + fmt.Sprint(MaxLength))
 			continue
 		}
 		hub := u.currentHubSafe()

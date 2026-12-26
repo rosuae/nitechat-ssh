@@ -10,9 +10,9 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const (
-	maxUsers = 21
+var MaxUsersPerRoom = 21
 
+const (
 	subscribeTimeout = 2 * time.Second
 	subscribeRetry   = time.Second
 	readyTimeout     = 3 * time.Second
@@ -234,7 +234,7 @@ func (h *Hub) InviteUser(inviter *message.User, targetFingerprint string) error 
 		fmt.Println("Failed to count invites:", err)
 		return message.ErrHubUnavailable
 	}
-	if count+1 >= maxUsers {
+	if count+1 >= int64(MaxUsersPerRoom) {
 		return message.ErrNotAllowed
 	}
 

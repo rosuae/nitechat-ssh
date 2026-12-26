@@ -13,7 +13,7 @@ needing a separate client application.
 - Basic SSH terminal and PTY support
 - `/disconnect` and `/quit` commands for leaving a room or session
 - `/invite` and `/kick` for private-room moderation
-- A 20-character message length limit
+- Configurable message length, room size and connection limits
 - Per-user message rate limiting with escalating cooldowns
 - Per-user room-join limiting with temporary bans
 - Username/room-name validation and message sanitization against terminal injection
@@ -52,11 +52,28 @@ join or create one:
 ```
 
 Once connected to a room, type a message and press Enter. Messages longer
-than 20 characters are rejected. Messages are limited to five messages in
+than 500 characters are rejected by default. Messages are limited to five messages in
 five seconds per user. Exceeding that limit starts a five-second cooldown;
 repeated violations double the cooldown up to 30 seconds. Ten room-join
 attempts within one minute result in a 30-second temporary ban from joining
 rooms.
+
+## Configuration
+
+Copy `.env.example` to `.env` and change what you need, then restart the server.
+Real environment variables win over the file. `.env` is not committed, so it can
+hold the Redis password.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `PORT` | `2222` | TCP port to listen on. |
+| `REDIS_ADDR` | `localhost:6379` | Redis address. |
+| `REDIS_PASSWORD` | none | Redis password. |
+| `HOST_KEY_PATH` | `cmd/nite-chat/.ssh/host_ed25519` | SSH host key file. |
+| `MAX_USERS_PER_ROOM` | `21` | Room size. Use the same value on every server. |
+| `MAX_MESSAGE_LENGTH` | `500` | Longest message, in characters. |
+| `MAX_CONNECTIONS` | `500` | Open connections per server. |
+| `MAX_CONNECTIONS_PER_IP` | `5` | Open connections per IP address. |
 
 ## Client commands
 

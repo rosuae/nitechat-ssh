@@ -8,7 +8,7 @@ import (
 
 func TestConnectionLimits(t *testing.T) {
 	s := &Server{connsByIP: make(map[string]int)}
-	for range maxConnectionsPerIP {
+	for range MaxConnectionsPerIP {
 		if !s.acquireConn("a") {
 			t.Fatal("refused below the per-IP limit")
 		}
@@ -24,7 +24,7 @@ func TestConnectionLimits(t *testing.T) {
 		t.Error("refused after a release")
 	}
 
-	s.conns = maxConnections
+	s.conns = MaxConnections
 	if s.acquireConn("c") {
 		t.Error("accepted above the total limit")
 	}

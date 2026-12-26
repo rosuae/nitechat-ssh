@@ -15,11 +15,11 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-const (
-	shutdownTimeout = 5 * time.Second
+const shutdownTimeout = 5 * time.Second
 
-	maxConnections      = 500
-	maxConnectionsPerIP = 5
+var (
+	MaxConnections      = 500
+	MaxConnectionsPerIP = 5
 )
 
 type Server struct {
@@ -92,7 +92,7 @@ func (s *Server) isBanned(fingerprint string) (bool, error) {
 func (s *Server) acquireConn(ip string) bool {
 	s.connsMu.Lock()
 	defer s.connsMu.Unlock()
-	if s.conns >= maxConnections || s.connsByIP[ip] >= maxConnectionsPerIP {
+	if s.conns >= MaxConnections || s.connsByIP[ip] >= MaxConnectionsPerIP {
 		return false
 	}
 	s.conns++
@@ -115,7 +115,7 @@ func (s *Server) Shutdown() error {
 
 	s.usersMu.RLock()
 	for _, user := range s.onlineUsers {
-		go user.CloseConn()
+		go user.Disconnect("The server is shutting down.")
 	}
 	s.usersMu.RUnlock()
 

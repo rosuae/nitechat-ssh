@@ -3,8 +3,12 @@ services:
     build: .
     container_name: nite-chat-local
     ports:
-      - "2222:2222"
-    environment:
+      - "${PORT:-2222}:2222"
+    env_file:
+      - path: .env
+        required: false
+    environment: # these win over .env
+      PORT: 2222
       REDIS_ADDR: redis:6379
     volumes:
       - nite-chat-hostkey:/app/.ssh

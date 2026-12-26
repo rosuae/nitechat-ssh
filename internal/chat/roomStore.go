@@ -191,7 +191,7 @@ func (s *roomStore) findUser(ctx context.Context, username string) (string, erro
 // enterRoom adds the user, or renews them if already inside. It returns false if the room is full.
 func (s *roomStore) enterRoom(ctx context.Context, roomID, fingerprint string) (bool, error) {
 	return enterRoomScript.Run(ctx, s.rdb, []string{roomUsersKey(roomID)},
-		fingerprint, maxUsers, int(roomTTL.Seconds())).Bool()
+		fingerprint, MaxUsersPerRoom, int(roomTTL.Seconds())).Bool()
 }
 
 func (s *roomStore) leaveRoom(ctx context.Context, roomID, fingerprint string) error {
