@@ -18,8 +18,6 @@ func (u *User) handleCommand(line string) bool {
 		_ = u.tty.WriteLine("Thanks for coming by!")
 		u.Close()
 		return true
-	case "/listrooms":
-		u.listHubs()
 	case "/join":
 		if len(args) != 1 {
 			_ = u.tty.WriteLine("Usage: /join <room>")
@@ -29,9 +27,17 @@ func (u *User) handleCommand(line string) bool {
 		if err != nil {
 			return false
 		}
+	case "/listrooms":
+		if !u.canExecute() {
+			return false
+		}
+		u.listHubs()
 	case "/invite":
 		if len(args) != 1 {
 			_ = u.tty.WriteLine("Usage: /invite <username>")
+			return false
+		}
+		if !u.canExecute() {
 			return false
 		}
 		u.invite(args[0])
@@ -40,12 +46,23 @@ func (u *User) handleCommand(line string) bool {
 			_ = u.tty.WriteLine("Usage: /kick <username>")
 			return false
 		}
+		if !u.canExecute() {
+			return false
+		}
 		u.kick(args[0])
 	default:
 		_ = u.tty.WriteLine("Unknown command: " + cmd)
 	}
 
 	return false
+}
+
+func (u *User) canExecute() bool {
+	if allowed, retryAfter := u.commandRateLimiter.Allow(time.Now()); !allowed {
+		_ = u.tty.WriteLine("Too many room command attempts. Try again in " + formatRetryAfter(retryAfter) + ".")
+		return false
+	}
+	return true
 }
 
 func (u *User) findTarget(username string) (string, bool) {

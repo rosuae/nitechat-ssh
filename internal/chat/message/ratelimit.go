@@ -58,12 +58,12 @@ func (l *messageRateLimiter) penalize(now time.Time) time.Duration {
 	return penalty
 }
 
-type joinRateLimiter struct {
+type cmdRateLimiter struct {
 	timestamps  []time.Time
 	bannedUntil time.Time
 }
 
-func (l *joinRateLimiter) Allow(now time.Time) (bool, time.Duration) {
+func (l *cmdRateLimiter) Allow(now time.Time) (bool, time.Duration) {
 	if now.Before(l.bannedUntil) {
 		return false, l.bannedUntil.Sub(now)
 	}

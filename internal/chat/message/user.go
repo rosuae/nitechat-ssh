@@ -21,7 +21,8 @@ type User struct {
 	receive            chan *Message
 	closed             bool
 	messageRateLimiter messageRateLimiter
-	joinRateLimiter    joinRateLimiter
+	commandRateLimiter cmdRateLimiter
+	joinRateLimiter    cmdRateLimiter
 
 	closeOnce sync.Once
 	connOnce  sync.Once
