@@ -53,7 +53,7 @@ func TestMessageRateLimiterResetsAfterQuietWindow(t *testing.T) {
 }
 
 func TestJoinRateLimiterBansOnTenthAttempt(t *testing.T) {
-	limiter := joinRateLimiter{}
+	limiter := cmdRateLimiter{}
 	now := time.Unix(0, 0)
 
 	for i := 0; i < joinLimit-1; i++ {

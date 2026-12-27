@@ -84,7 +84,7 @@ func (t *Terminal) HandleRequests(reqs <-chan *ssh.Request) {
 			var p ptyReq
 			if ssh.Unmarshal(req.Payload, &p) == nil {
 				t.setSize(int(p.Columns), int(p.Rows))
-				fmt.Println("PTY requested:", p.Term, p.Columns, p.Rows, p.Width, p.Height)
+				fmt.Printf("PTY requested: %q %dx%d\n", p.Term, p.Columns, p.Rows)
 			}
 			ok = true
 		case "window-change":

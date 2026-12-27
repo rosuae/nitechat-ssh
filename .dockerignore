@@ -4,3 +4,4 @@
 *.swp
 README.md
 cmd/nite-chat/.ssh
+.env
