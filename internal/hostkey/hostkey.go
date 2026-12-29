@@ -1,8 +1,7 @@
 package hostkey
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,34 +31,16 @@ func DefaultPath() (string, error) {
 
 func LoadSigner(path string) (ssh.Signer, error) {
 	privateKeyBytes, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("no host key at %s, create one with: ssh-keygen -t ed25519 -f %q", path, filepath.ToSlash(path))
+	}
 	if err != nil {
-		if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("read host key: %w", err)
-		}
-
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return nil, fmt.Errorf("create host key directory: %w", err)
-		}
-
-		_, privateKey, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, fmt.Errorf("generate host key: %w", err)
-		}
-
-		privateKeyBytes = privateKey
-		if err := os.WriteFile(path, privateKeyBytes, 0600); err != nil {
-			return nil, fmt.Errorf("write host key: %w", err)
-		}
+		return nil, fmt.Errorf("read host key: %w", err)
 	}
 
-	if len(privateKeyBytes) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("invalid Ed25519 private key size")
-	}
-
-	signer, err := ssh.NewSignerFromKey(ed25519.PrivateKey(privateKeyBytes))
+	signer, err := ssh.ParsePrivateKey(privateKeyBytes)
 	if err != nil {
-		return nil, fmt.Errorf("create host key signer: %w", err)
+		return nil, fmt.Errorf("parse host key %s: %w", path, err)
 	}
-
 	return signer, nil
 }

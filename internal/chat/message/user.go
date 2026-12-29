@@ -3,12 +3,15 @@ package message
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
 )
+
+const seenLimit = 200
 
 // to do: notifications channel
 type User struct {
@@ -18,7 +21,7 @@ type User struct {
 	tty                *Terminal
 	fingerprint        string
 	username           string
-	receive            chan *Message
+	receive            chan []*Message
 	closed             bool
 	messageRateLimiter messageRateLimiter
 	commandRateLimiter cmdRateLimiter
@@ -73,7 +76,7 @@ func NewUser(hMan HubManager, fp string, username string, channel ssh.Channel) *
 
 		fingerprint: fp,
 		username:    username,
-		receive:     make(chan *Message, 32),
+		receive:     make(chan []*Message, 32),
 	}
 	u.tty = NewTerminal(channel, u.Username())
 	return u
@@ -84,18 +87,30 @@ func (u *User) Fingerprint() string {
 }
 
 func (u *User) listen() {
-	for msg := range u.receive {
-		if msg == nil {
+	var seen []string
+	for msgs := range u.receive {
+		var text strings.Builder
+		for _, msg := range msgs {
+			if slices.Contains(seen, msg.id) {
+				continue
+			}
+			seen = append(seen, msg.id)
+			text.WriteString(msg.Render())
+		}
+		if len(seen) > seenLimit {
+			seen = slices.Clone(seen[len(seen)-seenLimit:])
+		}
+		if text.Len() == 0 {
 			continue
 		}
-		if _, err := u.tty.Write([]byte(msg.Render())); err != nil {
+		if _, err := u.tty.Write([]byte(text.String())); err != nil {
 			fmt.Println("Failed to write to user:", err)
 			return
 		}
 	}
 }
 
-func (u *User) Send(msg *Message) bool {
+func (u *User) Send(msgs ...*Message) bool {
 	u.receiveMu.RLock()
 	defer u.receiveMu.RUnlock()
 
@@ -104,7 +119,7 @@ func (u *User) Send(msg *Message) bool {
 	}
 
 	select {
-	case u.receive <- msg:
+	case u.receive <- msgs:
 		return true
 	default:
 		return false

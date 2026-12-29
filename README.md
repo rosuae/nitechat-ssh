@@ -7,7 +7,8 @@ needing a separate client application.
 ## Features
 
 - SSH public-key authentication with a persistent Ed25519 host key
-- Multiple in-memory chat rooms with room membership and user counts
+- Multiple chat rooms with room membership and user counts
+- Several server instances can share the same rooms and users through Redis
 - Room creation on demand, with empty rooms removed automatically
 - Broadcast messages to everyone in the current room
 - Basic SSH terminal and PTY support
@@ -20,19 +21,32 @@ needing a separate client application.
 
 ## Requirements
 
-- Go 1.27.1 or newer
+- Docker with Compose 2.24 or newer
 - An SSH client
+- Go 1.27.1 or newer, only to run the server outside Docker
 
 ## Quick start
 
-Start the server from the repository root:
+Run these from the repository root.
 
-```bash
-go run ./cmd/nite-chat
-```
+1. Create the server's SSH host key, without a passphrase. The server does not
+   start without it:
 
-The server listens on TCP port `2222` by default. Connect from another
-terminal:
+   ```bash
+   mkdir -p cmd/nite-chat/.ssh
+   ssh-keygen -t ed25519 -f cmd/nite-chat/.ssh/host_ed25519
+   ```
+
+2. Copy `.env.example` to `.env`, then uncomment `REDIS_PASSWORD` and set it to a
+   long random value of letters and digits.
+
+3. Start the server and Redis:
+
+   ```bash
+   docker compose up --build -d
+   ```
+
+The server listens on TCP port `2222` by default. Connect with:
 
 ```bash
 ssh -p 2222 yourname@localhost
@@ -42,8 +56,8 @@ Pick a name explicitly: by default `ssh` sends your local account name, which
 is rejected if it contains spaces or other disallowed characters (see
 [Names and input sanitization](#names-and-input-sanitization)).
 
-The server generates `cmd/nite-chat/.ssh/host_ed25519` on first start and
-reuses it on subsequent starts. Type `/listrooms` to see active rooms, then
+Keep the host key private and back it up: if it changes, users get a "host
+identification has changed" warning. Use the same key on every server. Type `/listrooms` to see active rooms, then
 join or create one:
 
 ```text
@@ -68,8 +82,8 @@ hold the Redis password.
 | --- | --- | --- |
 | `PORT` | `2222` | TCP port to listen on. |
 | `REDIS_ADDR` | `localhost:6379` | Redis address. |
-| `REDIS_PASSWORD` | none | Redis password. |
-| `HOST_KEY_PATH` | `cmd/nite-chat/.ssh/host_ed25519` | SSH host key file. |
+| `REDIS_PASSWORD` | none | Redis password. Required by `compose.yaml`. |
+| `HOST_KEY_PATH` | `cmd/nite-chat/.ssh/host_ed25519` | SSH host key file. Compose always uses the default file. |
 | `MAX_USERS_PER_ROOM` | `21` | Room size. Use the same value on every server. |
 | `MAX_MESSAGE_LENGTH` | `500` | Longest message, in characters. |
 | `MAX_CONNECTIONS` | `500` | Open connections per server. |
@@ -85,10 +99,10 @@ Available after connecting:
 | `/join <room>` | Join an existing room or confirm creation of a new room. |
 | `/disconnect` | Leave the current room without closing the SSH session. |
 | `/invite <username>` | Invite a connected user to the current private room (owner only). |
-| `/kick <username>` | Disconnect a user from the current private room (owner only). |
+| `/kick <username>` | Remove a user from the current private room and end their session (owner only). |
 | `/quit` | Close the chat session. |
 
-The displayed username combines the SSH username with the last four
+The displayed username combines the SSH username with the last eight
 characters of the public-key fingerprint.
 
 ## Private rooms
@@ -111,7 +125,7 @@ displayed username. This allows the owner to reconnect and retain ownership.
 
 If the owner disconnects, the private room remains available to its other
 connected users. Any user who disconnects is removed from the room. The room
-is automatically deleted once it becomes empty.
+is deleted about 30 seconds after it becomes empty.
 
 ## Names and input sanitization
 
@@ -139,18 +153,22 @@ The rules live in `internal/chat/message/validate.go`, with tests in
 
 ## Stopping the server
 
-In the terminal running the server, enter:
+With Docker:
 
-```text
-/quit
+```bash
+docker compose down
 ```
 
-This shuts down the TCP listener cleanly. `/quit` entered in an SSH session
-only closes that client session.
+This keeps the bans. Adding `-v` deletes them.
+
+When running with `go run`, enter `/quit` in the server's terminal. `/quit`
+entered in an SSH session only closes that client session.
 
 ## Banning users
 
-In the same terminal, for all servers that share the Redis:
+In the server console, for all servers that share the Redis. With Docker, open
+the console with `docker attach --sig-proxy=false nite-chat-local` and leave it
+with `Ctrl+C`:
 
 ```text
 /ban <username>
@@ -164,13 +182,13 @@ someone from returning with a new key.
 ## Architecture
 
 The executable entry point is in `cmd/nite-chat`. The SSH server and chat
-session lifecycle are implemented in `internal/chat`, while host-key
-generation and loading are handled by `internal/hostkey`.
+session lifecycle are implemented in `internal/chat`, while `internal/hostkey`
+loads the host key.
 
 Each SSH connection creates a `message.User`. The user reads input from its
 terminal and sends messages to the selected `Hub`. A `HubManager` creates,
-lists, and removes rooms. Each hub tracks its registered users and broadcasts
-messages to all connected users, including the sender. Each user has a
+lists, and removes rooms. A hub publishes messages to Redis, and every server
+with that room open delivers them to its own users, including the sender. Each user has a
 buffered receive channel and a listener goroutine that writes incoming
 messages to the SSH terminal.
 
@@ -178,9 +196,9 @@ messages to the SSH terminal.
 SSH client
     |
     v
-message.User ---> Hub ---> connected users
-      |                       |
-      +--- input              +--- terminal output
+message.User ---> Hub ---> Redis ---> Hub on each server ---> connected users
+      |                                                            |
+      +--- input                                 terminal output ---+
 ```
 
 ## Project layout
@@ -189,16 +207,16 @@ message.User ---> Hub ---> connected users
 cmd/nite-chat/             Application entry point and server console
 internal/chat/             SSH server, hubs, and session management
 internal/chat/message/     Users, commands, terminals, and chat messages
-internal/hostkey/          Ed25519 host-key generation and loading
+internal/hostkey/          SSH host-key loading
 ```
 
-Rooms and messages are held in memory and are not persisted between server
-restarts. The server's Ed25519 host key is stored in
-`cmd/nite-chat/.ssh/host_ed25519` and reused between restarts.
+Rooms, logins, bans and the last 30 messages of each room are kept in Redis. People
+who join see those messages, and they are deleted with the room. Rooms and
+logins expire after about 30 seconds unless a server renews them, so a crashed
+server's users disappear on their own. Bans never expire.
 
 When any user, including the owner of a private room, disconnects, they are
-removed from their current room. Private rooms remain available while they
-still have connected users and are removed when empty.
+removed from their current room.
 
 ## Development
 
@@ -214,36 +232,19 @@ Build the application:
 go build ./...
 ```
 
-## Local Docker testing
-
-Build the image:
+Run the tests with the race detector, without needing a local C compiler:
 
 ```bash
-docker build -t nite-chat .
+docker run --rm -v "${PWD}:/src" -w /src golang:1.27.1 go test -race ./...
 ```
 
-Create a named volume so the server's SSH host key survives container
-restarts:
+To try several servers on one machine, start Docker Compose, then run a second
+server on another port. It uses the same Redis:
 
 ```bash
-docker volume create nite-chat-hostkey
+PORT=2223 go run ./cmd/nite-chat
 ```
 
-Start the container:
+In PowerShell: `$env:PORT=2223; go run ./cmd/nite-chat`
 
-```bash
-docker run --rm \
-  --name nite-chat \
-  -p 2222:2222 \
-  -v nite-chat-hostkey:/app/.ssh \
-  nite-chat
-```
-
-Connect from another terminal:
-
-```bash
-ssh -p 2222 localhost
-```
-
-Stop the server with `Ctrl+C`. The named volume preserves the generated host
-key for the next run.
+An SSH key can only be logged in once, so use a different key for each test user.

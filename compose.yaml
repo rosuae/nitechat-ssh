@@ -11,7 +11,7 @@ services:
       PORT: 2222
       REDIS_ADDR: redis:6379
     volumes:
-      - nite-chat-hostkey:/app/.ssh
+      - ./cmd/nite-chat/.ssh/host_ed25519:/app/.ssh/host_ed25519:ro
     depends_on:
       redis:
         condition: service_healthy
@@ -20,13 +20,15 @@ services:
 
   redis:
     image: redis:7
-    command: redis-server --appendonly yes
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?set it in .env}
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
     volumes:
       - redis-data:/data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD", "redis-cli", "-e", "ping"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -34,4 +36,3 @@ services:
 
 volumes:
   redis-data:
-  nite-chat-hostkey:

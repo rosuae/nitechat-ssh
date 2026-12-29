@@ -1,6 +1,7 @@
 package message
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -9,6 +10,7 @@ import (
 var MaxLength = 500
 
 type Message struct {
+	id        string
 	sender    string
 	body      string
 	system    bool
@@ -17,6 +19,7 @@ type Message struct {
 
 func NewMessage(sender *User, body string) *Message {
 	return &Message{
+		id:        rand.Text(),
 		sender:    sender.Username(),
 		body:      body,
 		timestamp: time.Now(),
@@ -25,6 +28,7 @@ func NewMessage(sender *User, body string) *Message {
 
 func NewSystemMessage(body string) *Message {
 	return &Message{
+		id:        rand.Text(),
 		sender:    "system",
 		body:      body,
 		system:    true,
@@ -42,6 +46,7 @@ func (m *Message) Render() string {
 // wireMessage is the JSON form of a Message, used to send it between servers.
 // Its fields are exported because encoding/json ignores unexported ones.
 type wireMessage struct {
+	ID        string    `json:"id"`
 	Sender    string    `json:"sender"`
 	Body      string    `json:"body"`
 	System    bool      `json:"system"`
@@ -50,6 +55,7 @@ type wireMessage struct {
 
 func (m *Message) Encode() ([]byte, error) {
 	return json.Marshal(wireMessage{
+		ID:        m.id,
 		Sender:    m.sender,
 		Body:      m.body,
 		System:    m.system,
@@ -63,6 +69,7 @@ func DecodeMessage(data []byte) (*Message, error) {
 		return nil, fmt.Errorf("decode message: %w", err)
 	}
 	return &Message{
+		id:        w.ID,
 		sender:    w.Sender,
 		body:      w.Body,
 		system:    w.System,

@@ -20,6 +20,9 @@ func TestMessageRoundTrip(t *testing.T) {
 				t.Fatalf("DecodeMessage(%s): %v", data, err)
 			}
 
+			if got.id == "" || got.id != want.id {
+				t.Errorf("id = %q, want %q", got.id, want.id)
+			}
 			if got.Render() != want.Render() {
 				t.Errorf("Render() = %q, want %q", got.Render(), want.Render())
 			}
