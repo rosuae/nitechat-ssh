@@ -150,8 +150,31 @@ func (h *Hub) RegisterUser(user *message.User) error {
 
 	fmt.Println("Register user:", user.Username())
 	h.keepAlive()
+	h.sendHistory(user)
 	h.announce(user.Username() + " has joined your hub. Say Hi!")
 	return nil
+}
+
+func (h *Hub) sendHistory(user *message.User) {
+	ctx, cancel := redisContext()
+	defer cancel()
+	saved, err := h.store.history(ctx, h.info.ID)
+	if err != nil {
+		fmt.Println("Failed to read history:", err)
+		return
+	}
+	var msgs []*message.Message
+	for _, data := range saved {
+		msg, err := message.DecodeMessage([]byte(data))
+		if err != nil {
+			fmt.Println("Ignoring invalid message:", err)
+			continue
+		}
+		msgs = append(msgs, msg)
+	}
+	if len(msgs) > 0 && !user.Send(msgs...) {
+		fmt.Println("Failed to send history to user:", user.Username())
+	}
 }
 
 func (h *Hub) tryRegister(user *message.User) error {
@@ -379,8 +402,8 @@ func (h *Hub) SendMessage(msg *message.Message) error {
 
 	ctx, cancel := redisContext()
 	defer cancel()
-	if err := h.rdb.Publish(ctx, h.redisChannel(), data).Err(); err != nil {
-		return fmt.Errorf("publish message: %w", err)
+	if err := h.store.sendMessage(ctx, h.info.ID, h.redisChannel(), data); err != nil {
+		return fmt.Errorf("send message: %w", err)
 	}
 	return nil
 }

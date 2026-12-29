@@ -21,6 +21,8 @@ const (
 	roomInfoPrefix    = "room-info:"
 	userEventsChannel = "user-events"
 	bannedKey         = "banned" // never expires
+
+	historySize = 30
 )
 
 var errRoomReplaced = errors.New("another room took this name")
@@ -101,6 +103,10 @@ func invitedKey(roomID string) string {
 	return "room-invited:" + roomID
 }
 
+func historyKey(roomID string) string {
+	return "room-history:" + roomID
+}
+
 func (s *roomStore) create(ctx context.Context, name string, info roomInfo) (bool, error) {
 	data, err := json.Marshal(info)
 	if err != nil {
@@ -141,6 +147,9 @@ func (s *roomStore) keepAlive(ctx context.Context, name string, info roomInfo) e
 	if err := s.rdb.Expire(ctx, roomInfoKey(name), roomTTL).Err(); err != nil {
 		return err
 	}
+	if err := s.rdb.Expire(ctx, historyKey(info.ID), roomTTL).Err(); err != nil {
+		return err
+	}
 	return s.rdb.Expire(ctx, invitedKey(info.ID), inviteTTL).Err()
 }
 
@@ -172,6 +181,21 @@ func (s *roomStore) isInvited(ctx context.Context, roomID, fingerprint string) (
 
 func (s *roomStore) invitedCount(ctx context.Context, roomID string) (int64, error) {
 	return s.rdb.SCard(ctx, invitedKey(roomID)).Result()
+}
+
+func (s *roomStore) sendMessage(ctx context.Context, roomID, channel string, data []byte) error {
+	_, err := s.rdb.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+		pipe.RPush(ctx, historyKey(roomID), data)
+		pipe.LTrim(ctx, historyKey(roomID), -historySize, -1)
+		pipe.Expire(ctx, historyKey(roomID), roomTTL)
+		pipe.Publish(ctx, channel, data)
+		return nil
+	})
+	return err
+}
+
+func (s *roomStore) history(ctx context.Context, roomID string) ([]string, error) {
+	return s.rdb.LRange(ctx, historyKey(roomID), 0, -1).Result()
 }
 
 // holdUser returns false if the key is already logged in with another session.

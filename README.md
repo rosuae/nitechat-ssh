@@ -210,7 +210,8 @@ internal/chat/message/     Users, commands, terminals, and chat messages
 internal/hostkey/          SSH host-key loading
 ```
 
-Rooms, logins and bans are kept in Redis. Messages are not stored. Rooms and
+Rooms, logins, bans and the last 30 messages of each room are kept in Redis. People
+who join see those messages, and they are deleted with the room. Rooms and
 logins expire after about 30 seconds unless a server renews them, so a crashed
 server's users disappear on their own. Bans never expire.
 
